@@ -266,7 +266,7 @@ body{
 <div id="sitbadge" hidden>벤치에서 쉬는 중 · <span id="sittime">0:00</span></div>
 
 <aside id="hint">
-  <p>화면을 끌어 둘러보고 눈 위를 누르면 걸어가요. 트리, 장터, 상점, 이웃, 전망대, 밤하늘을 눌러 보세요. 니트샵 옆 골목을 따라가면 실내 놀이동산이 있고, 채팅으로 다른 방문자와 이야기할 수도 있어요.</p>
+  <p>화면을 끌어 둘러보고 눈 위를 누르면 걸어가요. 트리, 꼬마 기차, 눈썰매 미끄럼틀, 장터, 상점, 전망대, 밤하늘을 눌러 보세요. 니트샵 옆 빛의 터널을 지나면 실내 놀이동산이 있고, 채팅으로 다른 방문자와 이야기할 수도 있어요.</p>
   <button id="hintClose" type="button">알겠어요</button>
 </aside>
 
@@ -2816,7 +2816,7 @@ const PARK_SH=(function(){
         const pool=new THREE.Mesh(new THREE.PlaneGeometry(6,6),new THREE.MeshBasicMaterial({map:GLOW,color:0xffb867,transparent:true,opacity:.4,depthWrite:false,blending:THREE.AdditiveBlending}));
         pool.rotation.x=-PI/2; pool.position.y=.03; g.add(pool);
       });
-      for(let i=0;i<=16;i++){const f=i/16, x=-3.35+6.7*f, y=4.55-Math.sin(f*PI)*1.1; LP.push(x,y,s); tc.setHex(lcols[(i+s)%lcols.length]); LC.push(tc.r,tc.g,tc.b);}
+      if(s+8.2>41) for(let i=0;i<=16;i++){const f=i/16, x=-3.35+6.7*f, y=4.55-Math.sin(f*PI)*1.1; LP.push(x,y,s); tc.setHex(lcols[(i+s)%lcols.length]); LC.push(tc.r,tc.g,tc.b);}
     }
   }
   // the gate at the street mouth
@@ -3011,6 +3011,83 @@ const nameTag=mkLabel('나: '+myName);
 const BLOB=(function(){const c=mkCanvas(64,64),g=c.getContext('2d'),gr=g.createRadialGradient(32,32,0,32,32,32);
   gr.addColorStop(0,'rgba(10,16,34,.45)');gr.addColorStop(1,'rgba(10,16,34,0)');g.fillStyle=gr;g.fillRect(0,0,64,64);return new THREE.CanvasTexture(c);})();
 function blob(size){const m=new THREE.Mesh(new THREE.PlaneGeometry(size,size),new THREE.MeshBasicMaterial({map:BLOB,transparent:true,depthWrite:false}));m.rotation.x=-PI/2;m.position.y=.04;return m;}
+/* ---------- people's small moving parts, drawn in batches ---------- */
+// Hands, arms, feet, legs and ground shadows of every character are drawn as instances: one draw call per kind
+// of piece for the whole crowd instead of one per piece. The original meshes stay in place (on a layer the camera
+// doesn't see), so animation code keeps moving them as before; each frame their world matrices are copied over.
+const PEEP=(function(){
+  const LAYER=5, kinds=new Map(), people=[];
+  const lam=()=>{const m=new THREE.MeshLambertMaterial({color:0xffffff});
+    m.onBeforeCompile=sh=>{
+      sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nattribute float aE; varying float vE;').replace('#include <begin_vertex>','#include <begin_vertex>\nvE=aE;');
+      sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying float vE;').replace('vec3 totalEmissiveRadiance = emissive;','vec3 totalEmissiveRadiance = vColor*vE;');};
+    return m;};
+  const LAM=lam();
+  const BLOB_MAT=new THREE.MeshBasicMaterial({map:BLOB,transparent:true,depthWrite:false});
+  const BLOB_GEO=new THREE.PlaneGeometry(1,1);
+  const SPH={}; // sphere detail by the geometry it replaces
+  function kindFor(o){
+    const M=o.material;
+    if(M&&M.map===BLOB) return kind('blob',BLOB_GEO,BLOB_MAT,true);
+    let g=o.geometry;
+    if(g===UNIT_SPH||g===MID_SPH) g=MID_SPH;
+    return kind(g.uuid,g,LAM,false);
+  }
+  function kind(key,geo,mat,blob){
+    let k=kinds.get(key); if(k) return k;
+    k={geo,mat,blob,cap:0,n:0,mesh:null,parts:0}; kinds.set(key,k); return k;
+  }
+  function build(k){
+    const cap=Math.max(32,Math.ceil(k.parts*1.25));
+    if(k.mesh){scene.remove(k.mesh); k.mesh.dispose&&k.mesh.dispose();}
+    const g=k.blob?k.geo:k.geo.clone();
+    if(!k.blob) g.setAttribute('aE',new THREE.InstancedBufferAttribute(new Float32Array(cap),1).setUsage(THREE.DynamicDrawUsage));
+    const m=new THREE.InstancedMesh(g,k.mat,cap);
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    if(!k.blob){m.instanceColor=new THREE.InstancedBufferAttribute(new Float32Array(cap*3),3).setUsage(THREE.DynamicDrawUsage);}
+    m.frustumCulled=false; m.count=0; m.userData.noCast=true; if(k.blob) m.renderOrder=-1;
+    m.raycast=()=>{}; scene.add(m); k.mesh=m; k.cap=cap; k.aE=g.attributes.aE||null;
+  }
+  // register a character's pieces (any that are gone or merged away later are simply skipped)
+  function add(root,objs,body){
+    const parts=[];
+    objs.forEach(o=>{if(!o||!o.isMesh) return; const k=kindFor(o); k.parts++;
+      o.layers.set(LAYER); parts.push({o,k,s:k.blob?(o.geometry.parameters.width||1):1,M:null,e:0});});
+    if(parts.length) people.push({root,body:body||null,parts,gone:0});
+  }
+  // hand a character back to the normal renderer (e.g. Santa up in the sky, who mustn't be fogged)
+  function drop(root){
+    for(let i=people.length-1;i>=0;i--) if(people[i].root===root){people[i].parts.forEach(p=>{p.o.layers.set(0); p.k.parts--;}); people.splice(i,1);}
+  }
+  const _pm=new THREE.Matrix4(), _fr=new THREE.Frustum(), _sp=new THREE.Sphere(), _m=new THREE.Matrix4(), _c=new THREE.Color();
+  let pruneT=0;
+  function update(dt){
+    for(const k of kinds.values()){k.n=0; if(!k.mesh||k.parts>k.cap) build(k);}
+    camera.updateMatrixWorld(); _pm.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse); _fr.setFromProjectionMatrix(_pm);
+    for(const P of people){
+      const R=P.root; let o=R, on=true;
+      while(o){if(!o.visible){on=false; break;} if(o===scene) break; o=o.parent;}
+      if(!on||o!==scene){if(!o) P.gone++; continue;}
+      P.gone=0;
+      R.updateWorldMatrix(true,false);
+      _sp.center.setFromMatrixPosition(R.matrixWorld); _sp.radius=3*R.matrixWorld.getMaxScaleOnAxis(); if(!_fr.intersectsSphere(_sp)) continue;
+      if(P.body&&P.body.parent===R) P.body.updateWorldMatrix(false,false);
+      for(const p of P.parts){const ob=p.o, par=ob.parent; if(!ob.visible||!par) continue;
+        if(par!==R&&par!==P.body){let q=par, v=true; while(q&&q!==R){if(!q.visible){v=false; break;} q=q.parent;} if(!v||!q) continue; par.updateWorldMatrix(false,false);}
+        ob.updateWorldMatrix(false,false);
+        const k=p.k, i=k.n; if(i>=k.cap) continue;
+        if(p.s!==1){_m.makeScale(p.s,p.s,1); _m.premultiply(ob.matrixWorld); k.mesh.setMatrixAt(i,_m);} else k.mesh.setMatrixAt(i,ob.matrixWorld);
+        if(!k.blob){const M=ob.material;
+          if(p.M!==M){p.M=M; const c=M.color||_c.set(0xffffff), e=M.emissive; p.e=e?(e.r+e.g+e.b)/Math.max(.003,c.r+c.g+c.b):1;}
+          k.mesh.setColorAt(i,M.color||_c); k.aE.array[i]=p.e;}
+        k.n=i+1;}
+    }
+    for(const k of kinds.values()){const m=k.mesh; m.count=k.n; m.instanceMatrix.needsUpdate=true; if(!k.blob){m.instanceColor.needsUpdate=true; k.aE.needsUpdate=true;}}
+    // forget characters that have left the scene for good (visitors who went home)
+    pruneT+=dt||0; if(pruneT>2){pruneT=0; for(let i=people.length-1;i>=0;i--) if(people[i].gone>120){people[i].parts.forEach(p=>p.k.parts--); people.splice(i,1);}}
+  }
+  return {add,drop,update,LAYER};
+})();
 
 /* ---------- merging folk pieces, and people who aren't snowmen ---------- */
 // Fixed pieces of a character are merged into one mesh with per-vertex colours, so a crowd stays cheap to draw.
@@ -3094,10 +3171,10 @@ function makeHuman(o){
   const style=o.hair||pk(kid?['short','pony','bob','short','bun']:['short','long','bob','pony','bun','short','long']);
   const hatT=o.hatType||pk(kid?['beanie','beanie','santa','none','earmuff']:['beanie','none','earmuff','beanie','none','beret']);
   const coatT=o.coatType||pk(kid?['puffer','puffer','jacket']:['coat','puffer','jacket','coat']);
-  const skirt=!kid&&coatT!=='coat'&&(style==='long'||style==='bun'||style==='pony')&&Math.random()<.5;
+  const skirt=!kid&&o.pants==null&&coatT!=='coat'&&(style==='long'||style==='bun'||style==='pony')&&Math.random()<.5;
   const skinC=o.skin||pk(H_SKIN), skin=toon(skinC,.32), hair=toon(o.hairColor||pk(kid?H_HAIR_KID:H_HAIR),.22);
   const coat=toon(o.coat,.28), coatDk=toon(new THREE.Color(o.coat).multiplyScalar(.62).getHex(),.25), hatM=toon(o.hat,.3), scarfM=toon(o.scarf,.3);
-  const white=toon(0xf6f1e6,.45), dark=basic(0x1a1614), legM=toon(skirt?pk([0x2a2530,0x3a2a2e,0x1f2026]):pk(H_PANTS),.22), bootM=toon(pk(H_BOOTS),.22);
+  const white=toon(0xf6f1e6,.45), dark=basic(0x1a1614), legM=toon(skirt?pk([0x2a2530,0x3a2a2e,0x1f2026]):(o.pants!=null?o.pants:pk(H_PANTS)),.22), bootM=toon(o.boots!=null?o.boots:pk(H_BOOTS),.22);
   const add=(m,x,y,z,rx,ry,rz)=>{if(x!==undefined) m.position.set(x,y,z); if(rx!==undefined) m.rotation.set(rx||0,ry||0,rz||0); body.add(m); return m;};
   const cyl=(rt,rb,h,mat,seg)=>new THREE.Mesh(hGeo('c'+rt+'_'+rb+'_'+h+'_'+(seg||14),()=>new THREE.CylinderGeometry(rt,rb,h,seg||14)),mat);
   const tor=(r,t,mat,arc)=>new THREE.Mesh(hGeo('t'+r+'_'+t+'_'+(arc||7),()=>new THREE.TorusGeometry(r,t,6,20,arc||PI*2)),mat);
@@ -3117,6 +3194,10 @@ function makeHuman(o){
     add(new THREE.Mesh(hGeo('zip',()=>new THREE.BoxGeometry(.022,1,.012)),toon(0xd9d4cc,.4)),0,P.hip+tH/2,front+.032).scale.y=tH-.05;
     const hem=add(tor(P.tR+.035,.03,coatDk),0,P.hip+.02,0,PI/2); hem.scale.y=tz+.05;
   }
+  if(o.band){const wb=toon(0xf6f1e6,.5), gd=toon(0xe7c35a,.55);
+    [-1,1].forEach(sd=>{const b=add(new THREE.Mesh(hGeo('xbelt',()=>new THREE.BoxGeometry(.055,1,.018)),wb),0,P.hip+tH*.52,front+.036,0,0,sd*.62); b.scale.y=tH*1.08;
+      add(bl(.075,gd,sd*(P.shX+.02),P.sh-.005,0,1.1,.42,1));});
+    if(coatT!=='coat') [.2,.45,.7].forEach(f=>add(bl(.02,gd,0,P.hip+tH*f,front+.034)));}
   if(skirt){const s=add(cyl(.18,.28,.3,toon(pk([o.scarf,0x7a2a3a,0x2e4677,0x5a4a6a]),.3)),0,P.hip-.1,0); s.scale.z=.85;}
   add(cyl(.06*k,.068*k,.12,skin),0,P.sh+.05,0);
   add(tor(.11*k,.052*k,scarfM),0,P.sh+.03,0,PI/2);
@@ -3146,6 +3227,17 @@ function makeHuman(o){
   }else if(hatT==='santa'){
     const c=add(new THREE.Mesh(hGeo('santa'+kid,()=>new THREE.ConeGeometry(P.hR*1.05,.5*k,14)),toon(0xc8332c,.4)),.03,P.hY+P.hR*.85+.19*k,-.02,-.1,0,-.3);
     add(tor(P.hR*1.06,.05*k,white),0,P.hY+P.hR*.55,-.01,PI/2-.1); add(bl(.07*k,white,.2*k,P.hY+P.hR*.85+.38*k,-.04));
+  }else if(hatT==='shako'){
+    const tall=o.tall?1.35:1, hc=add(cyl(P.hR*.98,P.hR*1.06,.3*k*tall,hatM,16),0,P.hY+P.hR*.62+.15*k*tall,-.01);
+    add(tor(P.hR*1.06,.025*k,toon(0xe7c35a,.55)),0,P.hY+P.hR*.62+.02,-.01,PI/2);
+    add(tor(P.hR*.98,.02*k,toon(0xe7c35a,.55)),0,P.hY+P.hR*.62+.3*k*tall-.01,-.01,PI/2);
+    const vis=add(new THREE.Mesh(hGeo('visor'+kid,()=>new THREE.CylinderGeometry(P.hR*1.02,P.hR*1.02,.02,16,1,false,-PI/2,PI)),dark),0,P.hY+P.hR*.6,.035); vis.scale.z=1.25;
+    add(bl(.045*k,toon(0xe7c35a,.6),0,P.hY+P.hR*.75+.1*k*tall,P.hR*1.0));
+    add(bl(.07*k,toon(o.plume||0xf6f1e6,.5),0,P.hY+P.hR*.62+.3*k*tall+.12*k*tall,.03,.8,1.9,.8));
+  }else if(hatT==='cap'){
+    add(cyl(P.hR*1.04,P.hR*1.07,.15*k,hatM,16),0,P.hY+P.hR*.66,-.01);
+    const vis=add(new THREE.Mesh(hGeo('visor'+kid,()=>new THREE.CylinderGeometry(P.hR*1.02,P.hR*1.02,.02,16,1,false,-PI/2,PI)),dark),0,P.hY+P.hR*.6,.04); vis.scale.z=1.3;
+    add(tor(P.hR*1.05,.018*k,white),0,P.hY+P.hR*.66-.02,-.01,PI/2);
   }else if(hatT==='beret'){
     add(bl(P.hR*1.14,hatM,.03,P.hY+P.hR*.72,-.02,1,.32,1)).rotation.z=-.18;
     add(bl(.025,hatM,.03,P.hY+P.hR*1.07,-.02));
@@ -3177,20 +3269,20 @@ function makeHuman(o){
     bal.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(0,0,0),new V3(0,1.45,0)]),new THREE.LineBasicMaterial({color:0xf4efe6})));
     bal.add(bl(.26,toon(o.balloon||0xff5a4a,.45),0,1.7,0,1,1.15,1)); bal.add(bl(.045,toon(o.balloon||0xff5a4a,.45),0,1.42,0));
   }
-  const glove=Math.random()<.5?hatM:skin;
+  const glove=o.glove!=null?toon(o.glove,.4):Math.random()<.5?hatM:skin;
   const hands=[mL,mR].map(p=>{const h=bl(.062*k,glove,p[0],p[1],p[2]); h.userData.raw=new V3(p[0],p[1],p[2]); mapP(h.position); body.add(h); return h;});
   const UA=hGeo('ua'+kid,()=>{const g=new THREE.CylinderGeometry(.07*k,.062*k,1,10); g.translate(0,.5,0); return g;});
   const LA=hGeo('la'+kid,()=>{const g=new THREE.CylinderGeometry(.062*k,.054*k,1,10); g.translate(0,.5,0); return g;});
   const shoulders=[new V3(-P.shX,P.sh-.03,0),new V3(P.shX,P.sh-.03,0)];
   const arms=[0,1].map(()=>{const u=new THREE.Mesh(UA,coat), l=new THREE.Mesh(LA,coat); u.userData.dyn=l.userData.dyn=true; body.add(u,l); return [u,l];});
   // legs with a hip pivot; seated people (benches, rides) get a knee and sit with their hips at root level
-  const seat=o.seat||null, by=seat?-(P.hip-.04):0, T=(P.hip-.07)/2;
+  const seat=o.seat||null, by=seat?-(P.hip-.04):0, T=(P.hip-.07)/2, legP=[];
   const legs=[-1,1].map(s=>{const g=new THREE.Group(); g.position.set(s*P.legX,P.hip+by,0); g.userData.leg=true; root.add(g);
     const L=P.hip-.07;
     if(!seat){
       const lm=new THREE.Mesh(hGeo('leg'+kid,()=>new THREE.CylinderGeometry(P.legR,P.legR*.86,L,10)),legM); lm.position.y=-L/2; g.add(lm);
       const shaft=new THREE.Mesh(hGeo('shaft'+kid,()=>new THREE.CylinderGeometry(P.legR+.014,P.legR+.012,.17,10)),bootM); shaft.position.y=-L+.1; g.add(shaft);
-      g.add(bl(.085*(kid?.92:1),bootM,0,-L+.005,.04,1,.72,1.5)); mergeGroup(g);
+      const bt=bl(.085*(kid?.92:1),bootM,0,-L+.005,.04,1,.72,1.5); g.add(bt); legP.push(lm,shaft,bt);
     }else{
       const th=new THREE.Mesh(hGeo('thigh'+kid,()=>new THREE.CylinderGeometry(P.legR,P.legR*.93,T,10)),legM); th.position.y=-T/2; g.add(th);
       const kn=new THREE.Group(); kn.position.y=-T; g.add(kn);
@@ -3201,7 +3293,7 @@ function makeHuman(o){
       else{g.rotation.set(-.55,0,s*.42); kn.rotation.x=.5;}
     }
     return g;});
-  if(!seat) root.add(blob(1.05));
+  let shad=null; if(!seat){shad=blob(1.05); root.add(shad);}
   body.position.y=by;
   const sc=o.scale||1; root.scale.setScalar(sc);
   // map snowman-space hand positions onto these arms; positions nobody touched since the last pass are left alone
@@ -3255,6 +3347,7 @@ function makeHuman(o){
   const m={root,body,hands,rad:.3*sc,h:(P.h+by)*sc,stride:7,human:true,seated:!!seat,mapP,post,legs,anim(w,moving,t){anim0(w,moving,t); if(by) body.position.y+=by;}};
   // fold the fixed pieces into one mesh straight away (seated people never move their legs, so those go in too)
   bakeFolk({root,body,hands},!!seat);
+  PEEP.add(root,[hands[0],hands[1],...arms.flat(),...legP,shad],body);
   root.traverse(c=>{c.userData.noCast=true;});
   HUMANS.push(m);
   return m;
@@ -3327,7 +3420,7 @@ function makeFolk(o){
   const hands=[ball(.11,mit,mL[0],mL[1],mL[2]),ball(.11,mit,mR[0],mR[1],mR[2])]; body.add(hands[0],hands[1]);
   const shoe=toon(0x3d2a20,.2);
   const feet=[-.2,.2].map(x=>{const f=ball(.13,shoe,x,.07,.08,1,.55,1.3); root.add(f); return f;});
-  root.add(blob(1.5));
+  const shad=blob(1.5); root.add(shad); PEEP.add(root,[hands[0],hands[1],feet[0],feet[1],shad],body);
   const sc=o.scale||1; root.scale.setScalar(sc);
   return {root,body,hands,rad:.5*sc,h:(o.santa?2.35:1.95)*sc,stride:7,anim(w,moving,t){
     const p=w.phase;
@@ -3435,7 +3528,7 @@ function makeQuad(o){
 
 // followers walk alongside a leader: lead is the angular offset along the leader's direction, dr the lane offset
 const DEFS=[
-  {name:'산타 할아버지',make:()=>makeFolk({coat:0xc8332c,santa:true,scale:1.15}),r:15.6,dir:1,speed:.85,a:.4,
+  {name:'산타 할아버지',make:()=>makeFolk({coat:0xc8332c,santa:true,scale:1.15}),r:15.0,dir:1,speed:.85,a:.4,
    lines:['호호호! 메리 크리스마스!','올해 착한 일 많이 했니?','루돌프, 천천히 가자꾸나','선물 배달은 아직 비밀이란다']},
   {name:'루돌프',make:()=>makeQuad({kind:'reindeer',fur:0x8a5a3c,light:0xd8b48e}),follow:0,lead:.19,dr:0,
    lines:['(코가 반짝반짝 빛나요)','킁킁, 당근 냄새가 나요','산타 할아버지 따라가는 중!']},
@@ -3447,7 +3540,7 @@ const DEFS=[
    lines:['장 본 게 꽤 무겁네요, 허허','눈 오는 날엔 붕어빵이죠','콩이야, 천천히!']},
   {name:'강아지 콩이',make:()=>makeQuad({kind:'dog',fur:0xd99a5a,light:0xf6eadb,ear:0xb87a44,scale:.55}),follow:4,lead:-.075,dr:-.55,
    lines:['멍! 멍멍!','(꼬리를 신나게 흔들어요)','킁킁, 눈 냄새!']},
-  {name:'핫초코 언니',make:()=>makeFolk({coat:0x8a4b44,hat:0xf2ece0,scarf:0x5d7fc4,carry:'cocoa'}),r:17.3,dir:-1,speed:.95,a:5.4,
+  {name:'핫초코 언니',make:()=>makeFolk({coat:0x8a4b44,hat:0xf2ece0,scarf:0x5d7fc4,carry:'cocoa'}),r:15.4,dir:-1,speed:.95,a:5.4,
    lines:['핫초코 마시며 산책 중이에요','저 가게 쿠키가 맛있대요','올해도 수고 많았어요']},
   {name:'고양이 나비',make:()=>makeQuad({kind:'cat',fur:0xe89a4a,light:0xfff0de,scale:.45}),r:13.4,dir:1,speed:.7,a:1.0,
    lines:['야옹~','(눈송이를 잡으려고 해요)','냐앙, 발 시려']},
@@ -3521,6 +3614,7 @@ const SLEIGH=(function(){
   });
   sl.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(reins),new THREE.LineBasicMaterial({color:0xe7c35a})));
   root.traverse(o=>{ if(o.material){ if(o.material.map===BLOB) o.visible=false; o.material.fog=false; } });
+  root.traverse(o=>PEEP.drop(o));
   root.scale.setScalar(1.6);
   const TN=160, tp=new Float32Array(TN*3), tc=new Float32Array(TN*3), age=new Float32Array(TN).fill(9), base=new Float32Array(TN*3);
   const tg=new THREE.BufferGeometry(); tg.setAttribute('position',new THREE.BufferAttribute(tp,3)); tg.setAttribute('color',new THREE.BufferAttribute(tc,3));
@@ -3668,7 +3762,7 @@ let heroHitCool=4;
     {name:'하준',team:1,a:.36,r:10.5,coat:0x3b5f99,hat:0xe7c35a,scarf:0xf2ece0},
     {name:'지우',team:1,a:.52,r:9.6,coat:0xe0b84a,hat:0xd97aa8,scarf:0x5d7fc4}
   ];
-  KD.forEach(k=>{k.r*=PS; k.x=Math.cos(k.a)*k.r; k.z=Math.sin(k.a)*k.r;});
+  KD.forEach(k=>{k.r*=PS*1.3; k.x=Math.cos(k.a)*k.r; k.z=Math.sin(k.a)*k.r;});
   const cen=[0,1].map(tm=>{const m=KD.filter(k=>k.team===tm); return new V3(m.reduce((a,k)=>a+k.x,0)/m.length,0,m.reduce((a,k)=>a+k.z,0)/m.length);});
   KD.forEach(k=>{
     const o=cen[1-k.team];
@@ -6148,6 +6242,7 @@ let moveT=0, lookedWhileWalking=false;
 function goTo(p,cb){
   if(inside||trip.state!=='none'){ if(inside) toast(inside.room.park?'먼저 놀이동산에서 나가요':'먼저 가게에서 나가요'); return; }
   if(tour.state!=='none'){ if(tour.state==='top') toast('먼저 전망대에서 내려가요'); return; }
+  if(XTRA.ride) return;
   if(sitting) standUp();
   const t=clampSpot(p.clone());
   for(const o of heroBlocks){const dx=t.x-o.x,dz=t.z-o.z,d=Math.hypot(dx,dz),m=o.m+.1; if(d<m&&d>1e-4){const k=(m-d)/d; t.x+=dx*k; t.z+=dz*k;}}
@@ -6444,6 +6539,7 @@ function tap(x,y){
   const tw=ray.intersectObjects(towerHit,true); if(tw.length) cands.push({d:tw[0].distance,f:startTour});
   const sp=ray.intersectObjects(shopHit,true); if(sp.length&&sp[0].object.userData.shop){const shp=sp[0].object.userData.shop; cands.push({d:sp[0].distance+.01,f:()=>visitShop(shp)});}
   const pk=ray.intersectObjects(parkHit,true); if(pk.length) cands.push({d:pk[0].distance,f:visitPark});
+  const xh=ray.intersectObjects(XTRA.hit,true); if(xh.length){let o=xh[0].object; while(o&&!o.userData.xtra) o=o.parent; if(o) cands.push({d:xh[0].distance+.02,f:o.userData.xtra});}
   if(cands.length){cands.sort((a,b)=>a.d-b.d); cands[0].f(); return;}
   const p=new V3();
   if(tour.state==='top'){
@@ -6736,21 +6832,27 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
   const person=o=>({name:'방문객',make:()=>makeFolk(look(o))});
   const child=o=>({name:'꼬마',lines:KIDS,make:()=>makeFolk(look(Object.assign({scale:.68},o)))});
   const dog=(name,fur,light,ear)=>({name,make:()=>makeQuad({kind:'dog',fur,light,ear,scale:.5}),lines:['멍멍!','(신나서 꼬리를 흔들어요)']});
-  ring(person({carry:'bag'}),[Object.assign(child(),{lead:-.07,dr:-.85,lines:KIDS}),Object.assign(child({carry:'balloon',balloon:0x6fb8ff}),{lead:-.13,dr:.1,lines:KIDS})],11.4,1,1.0,.9);
-  ring(person({carry:'cocoa'}),[Object.assign(person(),{lead:0,dr:-.95})],12.1,-1,.9,3.6,true);
+  ring(person({carry:'bag'}),[Object.assign(child(),{lead:-.07,dr:-.85,lines:KIDS}),Object.assign(child({carry:'balloon',balloon:0x6fb8ff}),{lead:-.13,dr:.1,lines:KIDS})],12.2,1,1.0,.9);
+  ring(person({carry:'cocoa'}),[Object.assign(person(),{lead:0,dr:-.95})],12.4,-1,.9,3.6,true);
   ring(person(),[Object.assign(person({carry:'cocoa'}),{lead:-.05,dr:-.9}),Object.assign(person(),{lead:-.1,dr:.85})],13.1,1,1.05,5.2);
   ring(person({carry:'gift'}),[Object.assign(dog('강아지 보리',0xf2ece0,0xffffff,0xd9b48a),{lead:-.07,dr:-.6})],14.2,-1,1.2,1.4,true);
   ring(person({carry:'balloon',balloon:0xff5a8a}),[Object.assign(person(),{lead:0,dr:-.95})],15.2,1,.85,2.6);
-  ring(person(),[Object.assign(child({carry:'balloon',balloon:0xffd166}),{lead:-.08,dr:-.85,lines:KIDS}),Object.assign(person({carry:'bag'}),{lead:-.15,dr:0})],16.1,-1,.95,4.4,true);
-  ring(person({carry:'cocoa'}),[],16.6,1,1.1,.2,true);
-  ring(person({carry:'gift'}),[Object.assign(person({carry:'gift'}),{lead:-.05,dr:-.9})],16.4,-1,1.15,3.0);
+  ring(person(),[Object.assign(child({carry:'balloon',balloon:0xffd166}),{lead:-.08,dr:-.85,lines:KIDS}),Object.assign(person({carry:'bag'}),{lead:-.15,dr:0})],15.4,-1,.95,4.4,true);
+  ring(person({carry:'cocoa'}),[],14.8,1,1.1,.2,true);
+  ring(person({carry:'gift'}),[Object.assign(person({carry:'gift'}),{lead:-.05,dr:-.9})],15.7,-1,1.15,3.0);
   // more people now the plaza is bigger
   ring(person({carry:'bag'}),[Object.assign(child({carry:'balloon',balloon:0x7fd18b}),{lead:-.07,dr:-.8,lines:KIDS}),Object.assign(person(),{lead:-.12,dr:.2})],12.3,-1,1.0,2.1);
   ring(person(),[Object.assign(person({carry:'cocoa'}),{lead:0,dr:-.95})],15,1,.9,5.8,true);
-  ring(person({carry:'gift'}),[Object.assign(child(),{lead:-.08,dr:-.85,lines:KIDS})],17.3,1,1.05,1.0,true);
+  ring(person({carry:'gift'}),[Object.assign(child(),{lead:-.08,dr:-.85,lines:KIDS})],14.4,1,1.05,1.0,true);
   ring(person(),[Object.assign(dog('강아지 몽이',0x3a2a22,0xb88a5a,0x2a1c14),{lead:-.07,dr:-.6})],12.8,1,1.0,4.9,true);
+  ring(person({carry:'cocoa'}),[Object.assign(person(),{lead:-.05,dr:-.9}),Object.assign(child({carry:'balloon',balloon:0xffd166}),{lead:-.1,dr:-.4,lines:KIDS})],13.6,1,.95,2.4);
+  ring(person({carry:'balloon',balloon:0x6fb8ff}),[Object.assign(child({carry:'balloon',balloon:0xff5a8a}),{lead:-.06,dr:-.8,lines:KIDS})],14.0,-1,1.0,4.0,true);
+  ring(person({carry:'gift'}),[Object.assign(person({carry:'bag'}),{lead:0,dr:-.9})],12.0,1,1.05,5.5);
+  ring(person(),[Object.assign(child(),{lead:-.07,dr:-.8,lines:KIDS}),Object.assign(child({carry:'gift'}),{lead:-.13,dr:-.1,lines:KIDS})],14.6,1,.9,.6,true);
+  ring(person({carry:'bag'}),[Object.assign(person({carry:'cocoa'}),{lead:0,dr:-.95})],15.6,-1,1.05,5.0);
+  ring(person(),[Object.assign(dog('강아지 두부',0xf6f1e6,0xffffff,0xe8d8c0),{lead:-.07,dr:-.6})],13.3,-1,1.0,3.3,true);
   // kids racing each other round the plaza
-  {const i=walkers.length; add({name:'달리는 꼬마',make:()=>makeFolk(look({scale:.66})),r:10.9*PS,dir:-1,speed:2.4,a:2.0,lines:KIDS});
+  {const i=walkers.length; add({name:'달리는 꼬마',make:()=>makeFolk(look({scale:.66})),r:11.9*PS,dir:-1,speed:2.4,a:2.0,lines:KIDS});
     add({name:'달리는 꼬마',make:()=>makeFolk(look({scale:.64})),follow:i,lead:-.11,dr:.4,lines:KIDS});
     add({name:'달리는 꼬마',make:()=>makeFolk(look({scale:.62,carry:'balloon',balloon:0x7fd18b})),follow:i,lead:-.2,dr:-.3,lines:KIDS},true);}
   // face the walking direction from the first frame
@@ -6758,20 +6860,20 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
 
   /* queues at the market stalls */
   STALLS.forEach((st,k)=>{const sx=st.sellerSpot.x, sz=st.sellerSpot.z, d=Math.hypot(sx,sz), ux=-sx/d, uz=-sz/d;
-    const n=k%3===0?3:2;
+    const n=k%3===0?4:3;
     for(let j=0;j<n;j++){const r=2.5+j*.95, sd=(j%2?.32:-.18), x=sx+ux*r-uz*sd, z=sz+uz*r+ux*sd; if(!free(x,z,.3,18.6*PS)) break;
       const kid=j===n-1&&k%2===1;
       add({name:j?'줄 선 손님':'주문하는 손님',make:()=>makeFolk(look(kid?{scale:.68}:j===1&&k%4===2?{carry:'bag'}:{})),spot:{x,z,yaw:Math.atan2(sx-x,sz-z)},lines:QUEUE},j>0);
       block(x,z,.55,.42);}
   });
   /* friends chatting in small circles */
-  [[17.2,-7.6],[9.6,22.8],[-15.5,-16.5],[-19.5,8.2],[21,8],[8,-22.5]].forEach(([cx,cz],k)=>{if(!free(cx,cz,1.2)) return;
+  [[-30,22],[-70,22.5],[-125,21.5],[-150,21.5],[180,21.5],[163,19.6],[120,19],[55,19.5],[88,19.5]].map(([d,r])=>[Math.cos(d*PI/180)*r,Math.sin(d*PI/180)*r]).forEach(([cx,cz],k)=>{if(!free(cx,cz,1.2,25)) return;
     for(let j=0;j<3;j++){const a=j/3*PI*2+k, x=cx+Math.cos(a)*.85, z=cz+Math.sin(a)*.85;
       add({name:'수다 떠는 친구',make:()=>makeFolk(look(j===2&&k%2?{carry:'cocoa'}:j===1&&k===2?{carry:'gift'}:{})),spot:{x,z,yaw:Math.atan2(cx-x,cz-z)},lines:TALK},j===2);}
     block(cx,cz,1.5,1.2);});
 
   /* a family posing for a photo by the tree */
-  {const px=-1.6, pz=5.7, fx=-2.6, fz=8.9, yaw=Math.atan2(fx-px,fz-pz);
+  {const pa=106*PI/180, px=Math.cos(pa)*9.9, pz=Math.sin(pa)*9.9, fx=Math.cos(pa)*13.1, fz=Math.sin(pa)*13.1, yaw=Math.atan2(fx-px,fz-pz);
     [[-.55,0,{}],[.55,0,{carry:'gift'}],[0,.28,{scale:.66}]].forEach(([dx,dz,o],k)=>{const x=px+dx*Math.cos(yaw)+dz*Math.sin(yaw), z=pz-dx*Math.sin(yaw)+dz*Math.cos(yaw);
       const w=add({name:'사진 찍는 가족',make:()=>makeFolk(look(o)),spot:{x,z,yaw},lines:['김치~!','하나, 둘, 셋!','트리 다 나오게 찍어 줘!']});
       const base=w.anim; w.anim=(v,mv,t)=>{base(v,false,t); if(k!==1) v.hands[1].position.set(.36,1.3,.22); if(k===2) v.body.position.y+=Math.abs(Math.sin(t*3))*.06;};});
@@ -6795,7 +6897,7 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
     noCast(S); return .3;};
   // juggler
   // faces the way people come in, so the first thing you see is the show
-  {const x=-4.5, z=17, fy=Math.atan2(9,9.5), jw=add({name:'저글링 공연자',make:()=>makeFolk({coat:0x9b5fb0,hat:0xe0b84a,scarf:0xc8433a,human:true,hatType:'santa',hair:'short'}),spot:{x,z,y:busk(x,z,0x9b5fb0),yaw:fy},
+  {const x=-5.5, z=20.6, fy=Math.atan2(9,9.5), jw=add({name:'저글링 공연자',make:()=>makeFolk({coat:0x9b5fb0,hat:0xe0b84a,scarf:0xc8433a,human:true,hatType:'santa',hair:'short'}),spot:{x,z,y:busk(x,z,0x9b5fb0),yaw:fy},
       lines:['자, 공이 세 개! 이번엔 불붙은 사탕지팡이!','박수 부탁드려요~','메리 크리스마스 저글링!']});
     const balls=[0xc8433a,0xe0b84a,0x3b5f99].map(c=>{const b=ball(.1,toon(c,.5),0,0,0); b.userData.noCast=true; scene.add(b); return b;});
     const base=jw.anim, v=new V3(), P2=1.1;
@@ -6820,7 +6922,7 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
     const base=gw.anim; gw.anim=(w,mv,t)=>{base(w,mv,t); w.hands[1].position.set(.1,.58+Math.abs(Math.sin(t*9))*.1,.56); if(w.human) w.hands[0].position.set(-.53,.8,.55); else w.hands[0].position.set(-.4,1.0,.48); w.body.rotation.z=Math.sin(t*2.2)*.04;};
     CROWD.guitar=gw; audience(x,z,2.3,5,Math.atan2(-z,-x),2.4);}
   // balloon artist twisting balloon animals
-  {const x=-1.4*PS, z=-11.4*PS, fy=facingCenter(x,z), bw=add({name:'풍선 아티스트',make:()=>makeFolk({coat:0xd97aa8,hat:0x6fb8ff,scarf:0xffd166,human:false}),spot:{x,z,y:busk(x,z,0x2f6b4f),yaw:fy},
+  {const x=-2.6, z=-20.9, fy=facingCenter(x,z), bw=add({name:'풍선 아티스트',make:()=>makeFolk({coat:0xd97aa8,hat:0x6fb8ff,scarf:0xffd166,human:false}),spot:{x,z,y:busk(x,z,0x2f6b4f),yaw:fy},
       lines:['풍선 강아지 완성!','다음은 누구 차례?','어떤 동물 만들어 줄까?']});
     const dg=new THREE.Group(); dg.position.set(0,1.0,.5); bw.body.add(dg); const bm=toon(0xff5a8a,.5);
     [[0,0,0,.09,.09,.22],[0,.12,.17,.07,.07,.08],[0,.2,.24,.07,.11,.07],[-.06,-.12,-.12,.04,.12,.04],[.06,-.12,-.12,.04,.12,.04],[-.06,-.12,.12,.04,.12,.04],[.06,-.12,.12,.04,.12,.04],[0,.08,-.22,.035,.1,.035]]
@@ -6833,7 +6935,7 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
     audience(x,z,2.3,6,Math.atan2(-z,-x),2.6);}
 
   /* a Christmas photo zone with a little queue */
-  {const x=13.2, z=-13.6, yaw=facingCenter(x,z), F=new THREE.Group(); F.position.set(x,0,z); F.rotation.y=yaw; scene.add(F);
+  {const x=15.2, z=-15.7, yaw=facingCenter(x,z), F=new THREE.Group(); F.position.set(x,0,z); F.rotation.y=yaw; scene.add(F);
     const red=toon(0xc8433a,.4), gold=toon(0xe0b84a,.55), green=toon(0x24603f,.3);
     [-1,1].forEach(s=>{const p=new THREE.Mesh(new THREE.BoxGeometry(.22,2.8,.22),red); p.position.set(s*1.3,1.4,0); F.add(p);
       const c=new THREE.Mesh(new THREE.ConeGeometry(.2,.4,8),gold); c.position.set(s*1.3,3.0,0); F.add(c);});
@@ -6863,7 +6965,7 @@ const CROWD={extra:[],street:CROWD_ST,aud:[],cheerT:4,hidden:false,flashes:[]};
 
   /* people walking the street to and from the amusement park */
   const STREET_TALK=['놀이동산 퍼레이드 대박이래','롤러코스터 탈 사람?','성이 엄청 예쁘대','열기구 타 보고 싶다','다 놀고 붕어빵 먹자','회전목마 너무 예뻤어','퍼레이드 또 보고 싶다'];
-  for(let k=0;k<16;k++){
+  for(let k=0;k<24;k++){
     const kid=k%5===3, m=makeFolk(look(kid?{scale:.66}:[{carry:'bag'},{carry:'balloon',balloon:pick(PK_BULB)},{carry:'cocoa'},{}][k%4])); scene.add(m.root);
     const dir=k%2?-1:1, w=Object.assign({},m,{name:kid?'꼬마':'놀이동산 가는 사람',lines:kid?['회전목마 탈 거야!','퍼레이드 보러 가요!','빨리 가자~']:STREET_TALK,
       s:28+Math.random()*31.5,p:-dir*(1.0+Math.random()*1.3),dir,speed:.95+Math.random()*.45,pause:0,next:6+Math.random()*20,sayT:0,faceT:0,bub:null,phase:Math.random()*6,seed:Math.random()*6,yaw:0});
@@ -6914,6 +7016,426 @@ function updateCrowd(dt,t){
   }
 }
 
+/* ---------- festival extras: a toy train round the tree, a marching band, a snow slide, a tunnel of lights ---------- */
+const XTRA={hit:[],upd:[],ride:null};
+{
+  const pick=a=>a[Math.floor(Math.random()*a.length)];
+  const COATS=[0xc8433a,0x2f6b4f,0x3b5f99,0xd8a03a,0x9b5fb0,0x8a4b44,0x5d7fc4,0xd97aa8,0x4a5160,0x7d5238,0xe0b84a,0x2e4677];
+  const ACC=[0xf2ece0,0xe7c35a,0xc8433a,0x7fd18b,0x6fb8ff,0x2f6b4f,0xd97aa8,0xf6f1e6];
+  const look=o=>Object.assign({coat:pick(COATS),hat:pick(ACC),scarf:pick(ACC),human:Math.random()<.55},o||{});
+  const noCast=root=>root.traverse(o=>{o.userData.noCast=true;});
+  // characters here keep their legs free to move, even the ones whose spot moves along with a ride
+  const person=(def,light)=>{const w=spawn(def); bakeFolk(w,false); noCast(w.root); if(light) CROWD.extra.push(w); return w;};
+  // fold every plain mesh under a group into as few meshes as possible
+  const bake=g=>{g.updateMatrixWorld(true); const inv=new THREE.Matrix4().copy(g.matrixWorld).invert(), parts=[];
+    g.traverse(o=>{if(o.isMesh&&!o.userData.keep&&okBake(o)) parts.push(o);});
+    let chunk=[], nv=0;
+    const flush=()=>{if(chunk.length>1){const G=mergeMeshes(chunk,inv); if(G){chunk.forEach(m=>m.parent.remove(m)); g.add(new THREE.Mesh(G,FOLK_BAKE_MAT));}} chunk=[]; nv=0;};
+    parts.forEach(m=>{const c=m.geometry.attributes.position.count; if(nv+c>60000) flush(); chunk.push(m); nv+=c;}); flush();};
+  const bulbs=(P,C,size,parent)=>{const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(P,3)); g.setAttribute('color',new THREE.Float32BufferAttribute(C,3));
+    const m=new THREE.Points(g,new THREE.PointsMaterial({size:size||.4,map:GLOW,vertexColors:true,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending}));
+    m.frustumCulled=false; (parent||scene).add(m); return m;};
+  // a prop held in a hand (hands are small scaled spheres, so the prop undoes that scale)
+  const inHand=(w,i,obj)=>{const h=w.hands[i]; obj.scale.multiplyScalar(1/h.scale.x); h.add(obj); noCast(obj); return obj;};
+  // a snowman-space hand position for a point given in a grown-up's body space
+  const S=(x,y,z)=>[x/.62,.58+(y-.93)/1.15,(z-.03)/.6];
+  const setH=(h,p)=>h.position.set(p[0],p[1],p[2]);
+  const lerp3=(a,b,k)=>[a[0]+(b[0]-a[0])*k,a[1]+(b[1]-a[1])*k,a[2]+(b[2]-a[2])*k];
+  const gold=toon(0xe7c35a,.55), red=toon(0xc8332c,.35), blk=toon(0x22252e,.2), wood=toon(0x7a4a2a,.28), grn=toon(0x24603f,.3), cream=toon(0xf6f1e6,.45);
+  const mesh=(geo,mat,p,x,y,z,rx,ry,rz)=>{const o=new THREE.Mesh(geo,mat); o.position.set(x||0,y||0,z||0); if(rx||ry||rz) o.rotation.set(rx||0,ry||0,rz||0); p.add(o); return o;};
+  const box=(w,h,d,mat,p,x,y,z,rx,ry,rz)=>mesh(new THREE.BoxGeometry(w,h,d),mat,p,x,y,z,rx,ry,rz);
+  const cyl=(rt,rb,h,mat,p,x,y,z,rx,ry,rz,seg)=>mesh(new THREE.CylinderGeometry(rt,rb,h,seg||16),mat,p,x,y,z,rx,ry,rz);
+  const STICK=(()=>{const g=new THREE.CylinderGeometry(.012,.012,.4,6); g.rotateX(PI/2); g.translate(0,0,.2); return g;})();
+  const PUFF=(function(){const c=mkCanvas(64,64), q=c.getContext('2d');
+    for(let i=0;i<7;i++){const x=22+Math.random()*20, y=22+Math.random()*20, r=12+Math.random()*10, gr=q.createRadialGradient(x,y,0,x,y,r);
+      gr.addColorStop(0,'rgba(255,255,255,.7)'); gr.addColorStop(1,'rgba(255,255,255,0)'); q.fillStyle=gr; q.fillRect(0,0,64,64);}
+    return new THREE.CanvasTexture(c);})();
+  let dingT=0;
+  const ding=(f)=>{if(!ac||!musicOn||dingT>0) return; dingT=.5; const n=ac.currentTime; pluck(f||1318.5,n,.22,1.2); pluck((f||1318.5)*1.26,n+.16,.18,1.1);};
+  XTRA.upd.push(dt=>{dingT=Math.max(0,dingT-dt);});
+
+  /* ===== 꼬마 기차: a little steam train circling the tree ===== */
+  const TR={r:7.5,a:PI*.6,v:1,vmax:1.05,units:[],riders:[],wheels:[],rods:[],spin:0,held:false,heldT:0,toastCool:0,talkT:8,puffs:[],puffT:0,cross:null};
+  {
+    // the track: gravel bed, sleepers and two rails
+    const g=new THREE.Group(); scene.add(g);
+    const bed=new THREE.Mesh(new THREE.RingGeometry(TR.r-.78,TR.r+.78,128,1),lam(0x9aa1b2)); bed.rotation.x=-PI/2; bed.position.y=.025; g.add(bed);
+    const rail=toon(0xaab3c4,.4), slp=new THREE.BoxGeometry(1.22,.06,.17), sw=toon(0x6b4128,.25);
+    [-.38,.38].forEach(d=>{const t=new THREE.Mesh(new THREE.TorusGeometry(TR.r+d,.04,5,180),rail); t.rotation.x=PI/2; t.position.y=.11; g.add(t);});
+    for(let i=0;i<120;i++){const a=i/120*PI*2, s=new THREE.Mesh(slp,sw); s.position.set(Math.cos(a)*TR.r,.065,Math.sin(a)*TR.r); s.rotation.y=-a; g.add(s);}
+    // a level crossing on the way in from the street side, with a crossbuck and a warning lamp
+    const ca=PI/2, cw=new THREE.BoxGeometry(.3,.05,1.9);
+    for(let k=-2;k<=2;k++){const a=ca+k*.042, b=new THREE.Mesh(cw,toon(0x8a5a3a,.3)); b.position.set(Math.cos(a)*TR.r,.13,Math.sin(a)*TR.r); b.rotation.y=-a+PI/2; g.add(b);}
+    const cp=new THREE.Group(); cp.position.set(Math.cos(ca-.2)*(TR.r+1.25),0,Math.sin(ca-.2)*(TR.r+1.25)); cp.rotation.y=Math.atan2(-cp.position.x,-cp.position.z)+PI; g.add(cp);
+    cyl(.05,.06,2.1,cream,cp,0,1.05,0,0,0,0,8);
+    [-1,1].forEach(sd=>{box(.95,.15,.04,cream,cp,0,1.8,0,0,0,sd*.62); box(.97,.04,.045,red,cp,0,1.8,.005,0,0,sd*.62);});
+    const lampM=new THREE.MeshBasicMaterial({color:0x5a1a18}); const lamp=mesh(new THREE.SphereGeometry(.09,10,8),lampM,cp,0,1.45,.07); lamp.userData.keep=true;
+    const lg=glow(0xff3a2a,1.2,0); lg.position.set(0,1.45,.12); cp.add(lg);
+    TR.cross={lampM,lg,a:ca};
+    const sg=new THREE.Mesh(new THREE.PlaneGeometry(1.25,.36),new THREE.MeshBasicMaterial({map:signTex('기차 조심!','#a8202e','#fff3dc',360,64)})); sg.position.set(0,2.2,.03); cp.add(sg);
+    bake(g); noCast(g);
+    obstacles.push({x:cp.position.x,z:cp.position.z,m:.35}); heroBlocks.push({x:cp.position.x,z:cp.position.z,m:.3});
+  }
+  const wheelGeo=(r)=>{const g=new THREE.Group();
+    g.add(new THREE.Mesh(new THREE.CylinderGeometry(r,r,.08,20),toon(0xb8262c,.35)));
+    g.add(new THREE.Mesh(new THREE.CylinderGeometry(r*1.04,r*1.04,.05,20),blk));
+    g.add(new THREE.Mesh(new THREE.CylinderGeometry(r*.28,r*.28,.11,10),gold));
+    [0,PI/3,PI*2/3].forEach(a=>{const sp=new THREE.Mesh(new THREE.BoxGeometry(r*1.85,.1,.04),gold); sp.rotation.y=a; g.add(sp);});
+    g.updateMatrixWorld(true); return mergeMeshes(g.children,new THREE.Matrix4());};
+  const WHEEL=wheelGeo(.27), SWHEEL=wheelGeo(.17);
+  // locomotive: local +z is forward
+  const loco=(()=>{const g=new THREE.Group();
+    box(1.0,.16,2.3,blk,g,0,.36,0); box(1.06,.07,2.36,red,g,0,.47,0);
+    cyl(.36,.36,1.35,toon(0x1d4a36,.3),g,0,.84,.42,PI/2,0,0,22);
+    [-.15,.35,.85].forEach(z=>mesh(new THREE.TorusGeometry(.366,.032,6,26),gold,g,0,.84,z));
+    cyl(.4,.4,.2,red,g,0,.84,1.12,PI/2,0,0,22); cyl(.34,.34,.04,blk,g,0,.84,1.23,PI/2,0,0,22);
+    mesh(new THREE.TorusGeometry(.2,.065,6,18),grn,g,0,.84,1.27);
+    g.add(ball(.06,red,-.07,.66,1.31)); g.add(ball(.06,red,.07,.66,1.31)); g.add(ball(.04,red,0,.66,1.32));
+    cyl(.1,.14,.42,blk,g,0,1.36,.92,0,0,0,12); cyl(.21,.11,.18,blk,g,0,1.64,.92,0,0,0,12); mesh(new THREE.TorusGeometry(.205,.025,6,16),gold,g,0,1.73,.92,PI/2);
+    g.add(ball(.17,gold,0,1.2,.3,1,.85,1)); cyl(.05,.12,.17,gold,g,0,1.3,.6,0,0,0,10); g.add(ball(.035,gold,0,1.4,.6));
+    box(.22,.2,.2,blk,g,0,1.25,1.12); const lf=g.add(ball(.075,basic(0xfff2c0),0,1.25,1.22,1,1,.5));
+    // cowcatcher
+    const cc=mesh(new THREE.ConeGeometry(.5,.42,4),red,g,0,.26,1.3,PI/2,PI/4,0); cc.scale.set(1,1,.45);
+    // the cab: open at the back so you can see the driver
+    box(1.0,1.05,.07,red,g,0,1.0,-.22); box(.4,.3,.08,toon(0x2a3a55,.5),g,0,1.18,-.2);
+    [-1,1].forEach(sd=>{box(.07,.42,.82,red,g,sd*.5,.7,-.62); box(.08,1.08,.08,red,g,sd*.48,1.02,-1.02); box(.09,.05,.84,gold,g,sd*.5,.93,-.62);});
+    box(1.2,.08,1.08,grn,g,0,1.6,-.6); box(1.12,.06,1.0,toon(0xf4f8ff,.4),g,0,1.66,-.6);
+    box(1.0,.06,.9,wood,g,0,.5,-.62);
+    // a string of bulbs round the cab roof
+    const P=[],C=[],c=new THREE.Color(); for(let i=0;i<22;i++){const f=i/22, a=f*PI*2, x=Math.cos(a)*.62, z=-.6+Math.sin(a)*.55; P.push(Math.max(-.6,Math.min(.6,x)),1.56,Math.max(-1.14,Math.min(-.06,z))); c.setHex(PK_BULB[i%PK_BULB.length]); C.push(c.r,c.g,c.b);}
+    g.userData.bulbs=bulbs(P,C,.26,g);
+    const gl=glow(0xfff0c0,2.0,.85); gl.position.set(0,1.25,1.35); g.add(gl);
+    const chim=new THREE.Object3D(); chim.position.set(0,1.78,.92); g.add(chim); g.userData.chim=chim;
+    // driving wheels and connecting rods
+    [-1,1].forEach(sd=>{[.62,.02,-.58].forEach(z=>{const w=new THREE.Mesh(WHEEL,FOLK_BAKE_MAT); w.position.set(sd*.54,.28,z); w.rotation.set(0,0,PI/2); w.userData.keep=true; g.add(w); TR.wheels.push(w);});
+      const rod=box(.04,.05,1.3,gold,g,sd*.6,.28,.02); rod.userData.keep=true; TR.rods.push(rod);});
+    bake(g); return g;})();
+  // tender full of presents
+  const tender=(()=>{const g=new THREE.Group();
+    box(.96,.14,1.2,blk,g,0,.36,0); box(1.0,.48,1.16,grn,g,0,.7,0); box(1.04,.05,1.2,gold,g,0,.95,0);
+    [[0xc8433a,.4,.3,.35,-.2,.0],[0x3b5f99,.36,.34,.3,.22,.25],[0xe0b84a,.3,.26,.3,.18,-.3],[0x9b5fb0,.32,.3,.28,-.2,.35],[0xf6f1e6,.26,.22,.26,0,-.05]].forEach(([col,w,h,d,x,z],k)=>{
+      const y=.98+h/2+(k===4?.32:0); box(w,h,d,toon(col,.32),g,x,y,z,0,k*.4,0); box(w+.02,h+.01,.05,gold,g,x,y,z,0,k*.4,0); box(.05,h+.01,d+.02,gold,g,x,y,z,0,k*.4,0);});
+    const tr=new THREE.Group(); tr.position.set(0,1.1,-.42); g.add(tr);
+    [[.3,.42,.25],[.23,.34,.48],[.15,.26,.68]].forEach(([r,h,y])=>mesh(new THREE.ConeGeometry(r,h,9),grn,tr,0,y,0)); tr.add(ball(.05,gold,0,.86,0));
+    [-1,1].forEach(sd=>[.36,-.36].forEach(z=>{const w=new THREE.Mesh(SWHEEL,FOLK_BAKE_MAT); w.position.set(sd*.5,.18,z); w.rotation.set(0,0,PI/2); g.add(w);}));
+    box(.12,.08,.4,blk,g,0,.34,.75);
+    bake(g); return g;})();
+  // open carriages with benches
+  const carriage=(col,canopy)=>{const g=new THREE.Group(), cm=toon(col,.32);
+    box(.96,.12,1.56,blk,g,0,.36,0); box(1.02,.06,1.62,gold,g,0,.44,0);
+    [-1,1].forEach(sd=>{box(.06,.42,1.56,cm,g,sd*.48,.68,0); box(.09,.05,1.62,gold,g,sd*.48,.9,0);});
+    [-1,1].forEach(sd=>{box(.96,.42,.06,cm,g,0,.68,sd*.78); box(1.02,.05,.09,gold,g,0,.9,sd*.78);});
+    [.35,-.38].forEach(z=>{box(.84,.08,.32,wood,g,0,.6,z); box(.84,.32,.06,wood,g,0,.78,z-.17);});
+    if(canopy){[-1,1].forEach(sx=>[-1,1].forEach(sz=>cyl(.03,.03,1.0,cream,g,sx*.45,1.4,sz*.74,0,0,0,6)));
+      const roof=box(1.12,.06,1.7,toon(0xc8433a,.35),g,0,1.92,0); for(let i=0;i<5;i++) box(.16,.065,1.72,cream,g,-.4+i*.2,1.925,0);}
+    [-1,1].forEach(sd=>[.5,-.5].forEach(z=>{const w=new THREE.Mesh(SWHEEL,FOLK_BAKE_MAT); w.position.set(sd*.5,.18,z); w.rotation.set(0,0,PI/2); g.add(w);}));
+    box(.12,.08,.4,blk,g,0,.34,.95);
+    bake(g); return g;};
+  const cars=[carriage(0x2f6b4f),carriage(0x3b5f99),carriage(0xe0b84a,true)];
+  [[loco,0],[tender,-2.12],[cars[0],-3.98],[cars[1],-5.84],[cars[2],-7.7]].forEach(([g,off],k)=>{scene.add(g); noCast(g);
+    const hb={x:0,z:0,m:k===0?1.0:.85}; heroBlocks.push(hb); TR.units.push({g,off,hb}); g.userData.xtra=()=>trainClick(); XTRA.hit.push(g);});
+  // who rides: the driver, and kids (and one grown-up) in the carriages
+  const KIDL=['칙칙폭폭~!','기차 최고!','안녕하세요~!','한 바퀴 더 타고 싶어요!','트리가 엄청 커요!','손 흔들어 주세요~'];
+  const ride=(unit,lx,ly,lz,def,kind,bal)=>{const w=person(Object.assign({spot:{x:0,z:0,yaw:0}},def)); TR.riders.push({w,unit,lx,ly,lz,kind,bal}); return w;};
+  const driver=ride(0,0,.52,-.66,{name:'기관사 아저씨',make:()=>makeFolk({human:true,seat:'chair',scale:.9,coat:0x1f2a5a,hat:0x2a3550,scarf:0xc8433a,hatType:'cap',hair:'short',glove:0xf2ece0}),
+    lines:['칙칙폭폭! 눈꽃 기차 출발합니다~','다음 역은 크리스마스 트리 앞이에요!','기차가 지나가요, 조심하세요~','뿌우~! 기적 소리 들었어요?']},'driver');
+  const kid=(o)=>({name:'기차 탄 꼬마',lines:KIDL,make:()=>makeFolk(look(Object.assign({scale:.68},o)))});
+  ride(2,-.2,.64,.37,Object.assign(kid({human:true,seat:'chair'}),{}),'wave');
+  ride(2,.2,.47,-.36,kid({human:false}),'hold');
+  ride(3,-.2,.64,.37,kid({human:true,seat:'chair',hatType:'santa'}),'wave');
+  ride(3,.2,.64,-.36,{name:'기차 탄 엄마',lines:['아이가 너무 좋아해요','기차에서 보는 트리가 제일 예뻐요','다음엔 아빠랑 같이 타자'],make:()=>makeFolk(look({human:true,seat:'chair',scale:.9}))},'hold');
+  ride(4,-.2,.47,.37,kid({human:false,carry:'balloon',balloon:0xff5a8a}),'hold',true);
+  ride(4,.2,.64,-.36,kid({human:true,seat:'chair'}),'wave');
+  TR.riders.forEach((R,k)=>{const w=R.w, base=w.anim; w.rideK=k;
+    w.anim=(v,mv,t)=>{base(v,false,t); const near=Math.hypot(hero.position.x-v.root.position.x,hero.position.z-v.root.position.z)<10;
+      if(R.kind==='driver'){const pull=TR.toot>0; setH(v.hands[0],[-.3,.72,.42]); setH(v.hands[1],pull?[.25,1.2+Math.sin(t*18)*.04,.2]:[.3,.75,.45]); v.body.rotation.z=Math.sin(t*1.8)*.03;}
+      else if(R.kind==='wave'&&(near||TR.held)){const s=Math.sin(t*8+v.seed); setH(v.hands[1],[.42,1.28+s*.08,.12+s*.06]); v.body.rotation.z=Math.sin(t*3+v.seed)*.06; v.body.position.y+=Math.abs(Math.sin(t*6+v.seed))*.03;}
+      else{setH(v.hands[0],[-.36,.6,.32]); if(!R.bal) setH(v.hands[1],[.36,.6,.32]); v.body.rotation.z=Math.sin(t*1.6+v.seed)*.03;}};});
+  // a few families by the track waving as the train goes by
+  const watchers=[];
+  [[20,0],[58,1],[-18,2],[-72,1],[-112,0],[158,2],[140,1]].forEach(([deg,kn],k)=>{const a=deg*PI/180, r=TR.r+2.05;
+    const add1=(dr,dt,o,kd)=>{const aa=a+dt/r, x=Math.cos(aa)*(r+dr), z=Math.sin(aa)*(r+dr);
+      const w=person({name:kd?'기차 구경하는 꼬마':'기차 구경하는 사람',make:()=>makeFolk(look(o)),spot:{x,z,yaw:Math.atan2(-x,-z)},lines:kd?['기차다아~!','나도 탈래요!','칙칙폭폭!','안녕~!']:['아이가 기차를 너무 좋아해요','다음 차례에 타 볼까?','트리랑 기차, 진짜 예쁘다']},k%2===1);
+      obstacles.push({x,z,m:.5}); heroBlocks.push({x,z,m:.42}); if(kd) watchers.push(w); return w;};
+    add1(.25,0,{},false);
+    for(let j=0;j<=kn;j++) add1(-.25,(j%2?-1:1)*(.6+j*.25),{scale:.64+Math.random()*.06,carry:j===1?'balloon':undefined,balloon:pick(PK_BULB)},true);});
+  watchers.forEach(w=>{const base=w.anim; w.anim=(v,mv,t)=>{base(v,false,t); const L=TR.units[0].g.position, d=Math.hypot(L.x-v.root.position.x,L.z-v.root.position.z);
+    if(d<5.5){const s=Math.sin(t*9+v.seed); setH(v.hands[1],[.4,1.25+s*.08,.15]); v.body.position.y+=Math.abs(Math.sin(t*7+v.seed))*.09;}};});
+  // smoke puffs from the chimney
+  for(let i=0;i<10;i++){const sp=new THREE.Sprite(new THREE.SpriteMaterial({map:PUFF,color:0xe9eef6,transparent:true,opacity:0,depthWrite:false})); sp.visible=false; scene.add(sp); TR.puffs.push({sp,t:1,vx:0,vz:0});}
+  function trainClick(){
+    TR.toot=1.2; ding(988); say(driver,true,pick(driver.lines)); TR.talkT=5;
+    const kids=TR.riders.filter(R=>R.kind!=='driver'); const R=pick(kids); setTimeout(()=>say(R.w,true),900);
+    toast('칙칙폭폭! 눈꽃 기차가 트리를 돌고 있어요');
+  }
+  XTRA.upd.push((dt,t)=>{
+    // stop for my character if they're standing on the track just ahead
+    const h=hero.position, hr=Math.hypot(h.x,h.z);
+    let ahead=Math.atan2(h.z,h.x)-TR.a; ahead=((ahead%(PI*2))+PI*2)%(PI*2); const da=ahead*TR.r-1.3;
+    const block=!inside&&tour.state==='none'&&Math.abs(hr-TR.r)<1.3&&da>-.2&&da<3.2;
+    if(block&&!TR.held){TR.held=true; if(TR.toastCool<=0){toast('땡땡~ 기차가 잠깐 멈췄어요. 먼저 지나가세요!'); TR.toastCool=12;} TR.toot=1; ding(1174.7);}
+    if(!block&&TR.held){TR.heldT+=dt; if(TR.heldT>.8){TR.held=false; TR.heldT=0;}} else TR.heldT=0;
+    TR.toastCool-=dt; if(TR.toot>0) TR.toot-=dt;
+    const tv=TR.held?0:TR.vmax; TR.v+=(tv-TR.v)*Math.min(1,dt*(TR.held?3.2:.7));
+    TR.a+=TR.v/TR.r*dt; TR.spin+=TR.v/.27*dt;
+    for(const U of TR.units){const a=TR.a+U.off/TR.r, x=Math.cos(a)*TR.r, z=Math.sin(a)*TR.r; U.g.position.set(x,0,z); U.g.rotation.y=Math.atan2(-Math.sin(a),Math.cos(a)); U.hb.x=x; U.hb.z=z;}
+    TR.units[0].g.position.y=Math.abs(Math.sin(TR.spin*2))*.012*TR.v;
+    TR.wheels.forEach(w=>{w.rotation.x=TR.spin;});
+    TR.rods.forEach(r=>{r.position.y=.28+Math.sin(TR.spin)*.1; r.position.z=.02+Math.cos(TR.spin)*.1;});
+    for(const R of TR.riders){const U=TR.units[R.unit], g=U.g, cy=Math.cos(g.rotation.y), sy=Math.sin(g.rotation.y);
+      R.w.spot.x=g.position.x+R.lx*cy+R.lz*sy; R.w.spot.z=g.position.z-R.lx*sy+R.lz*cy; R.w.spot.yaw=g.rotation.y; R.w.root.position.y=R.ly+g.position.y;}
+    // chuffing smoke
+    TR.puffT-=dt*(.4+TR.v);
+    if(TR.puffT<=0&&TR.v>.12){TR.puffT=.32; const P=TR.puffs.find(p=>p.t>=1); if(P){const c=TR.units[0].g.userData.chim; c.updateWorldMatrix(true,false); c.getWorldPosition(P.sp.position); P.t=0; P.vx=(Math.random()-.5)*.25; P.vz=(Math.random()-.5)*.25; P.sp.visible=true;}}
+    for(const P of TR.puffs){if(P.t>=1) continue; P.t+=dt/1.9; if(P.t>=1){P.sp.visible=false; continue;}
+      P.sp.position.x+=P.vx*dt; P.sp.position.z+=P.vz*dt; P.sp.position.y+=dt*(1.1-P.t*.5); const s=.35+P.t*1.5; P.sp.scale.set(s,s,1); P.sp.material.opacity=.55*(1-P.t)*Math.min(1,P.t*8);}
+    // the crossing lamp blinks while the train is near it
+    {const C=TR.cross; let d=C.a-TR.a; d=Math.atan2(Math.sin(d),Math.cos(d))*TR.r; const on=d>-9.5&&d<3.5&&(t*2.4%1)<.5;
+      C.lampM.color.setHex(on?0xff3a2a:0x5a1a18); C.lg.material.opacity=on?.9:0;}
+    // now and then somebody on board says something
+    TR.talkT-=dt; if(TR.talkT<=0){TR.talkT=9+Math.random()*9; const R=pick(TR.riders); if(Math.hypot(hero.position.x-R.w.root.position.x,hero.position.z-R.w.root.position.z)<16) say(R.w);}
+    const lb=TR.units[0].g.userData.bulbs; if(lb) lb.material.opacity=.75+.25*Math.sin(t*3);
+  });
+
+  XTRA.train=TR;
+  /* ===== 마칭 밴드: a marching band round the plaza ===== */
+  const BAND={t:0,members:[],haltT:28,notesT:0,beat:-1};
+  {
+    const UNI={coat:0xb3262b,hat:0x1f2a5a,scarf:0xe7c35a,pants:0x1f2a44,boots:0x1a1a1e,glove:0xf6f1e6,band:true,coatType:'jacket',hatType:'shako',human:true};
+    const mk=(o,build)=>()=>{const m=makeFolk(Object.assign({},UNI,o)); if(build) build(m); return m;};
+    const grp=(m,x,y,z)=>{const g=new THREE.Group(); g.position.set(x,y,z); m.body.add(g); return g;};
+    const R0=16.0, L0=1.85;
+    // drum major leads with a baton
+    const lead=person({name:'악대장',r:R0,dir:1,speed:.72,a:L0,make:mk({coat:0xf6f1e6,hat:0xf6f1e6,plume:0xc8332c,tall:true,pants:0xf6f1e6,hair:'short'}),
+      lines:['크리스마스 퍼레이드 밴드입니다~!','하나, 둘! 하나, 둘!','박자에 맞춰 박수 주세요~!','좌향좌~ 앞으로 갓!']});
+    lead.next=1e9; lead.band='major';
+    const baton=new THREE.Group(); baton.add(new THREE.Mesh(new THREE.CylinderGeometry(.018,.018,1.0,6),cream)); baton.add(ball(.06,gold,0,.52,0)); baton.add(ball(.04,gold,0,-.5,0));
+    const bt=inHand(lead,1,baton); lead.baton=bt;
+    const li=walkers.indexOf(lead);
+    const LINES=['빰빠밤~ 빠밤! ♪','둥! 둥! 둥둥!','메리 크리스마스~!','다 같이 행진해요!','징~! 짝짝!'];
+    const mem=(lead_,dr,o,build,kind)=>{const w=person({name:'마칭 밴드',follow:li,lead:lead_,dr,lines:LINES,make:mk(o,build)}); w.band=kind; BAND.members.push(w); return w;};
+    const trumpet=m=>{const g=grp(m,0,1.47,.24); g.rotation.x=.12; cyl(.026,.026,.42,gold,g,0,0,.21,PI/2,0,0,8);
+      cyl(.075,.026,.15,gold,g,0,0,.47,PI/2,0,0,12); [-.03,0,.03].forEach(x=>cyl(.014,.014,.1,gold,g,x+.01,.05,.12,0,0,0,6)); box(.05,.05,.12,gold,g,0,-.03,.28);};
+    const snare=m=>{const g=grp(m,0,.98,.36); g.rotation.x=.22; cyl(.21,.21,.15,cream,g,0,0,0,0,0,0,20); [-.075,.075].forEach(y=>mesh(new THREE.TorusGeometry(.21,.018,5,22),toon(0xb3262b,.35),g,0,y,0,PI/2));
+      for(let k=0;k<8;k++){const a=k/8*PI*2; box(.012,.15,.012,gold,g,Math.cos(a)*.215,0,Math.sin(a)*.215);}};
+    const bass=m=>{const g=grp(m,0,1.08,.52); cyl(.37,.37,.3,toon(0xb3262b,.35),g,0,0,0,0,0,PI/2,24); [-1,1].forEach(sd=>{cyl(.35,.35,.01,cream,g,sd*.152,0,0,0,0,PI/2,24); mesh(new THREE.TorusGeometry(.36,.022,5,26),gold,g,sd*.152,0,0,0,PI/2,0);});
+      for(let k=0;k<10;k++){const a=k/10*PI*2; box(.3,.014,.014,gold,g,0,Math.cos(a)*.372,Math.sin(a)*.372);}
+      const st=new THREE.Mesh(new THREE.CircleGeometry(.12,16),toon(0xe7c35a,.6)); st.position.set(.16,0,0); st.rotation.y=PI/2; g.add(st);};
+    const tuba=m=>{const g=grp(m,0,1.12,.02); const t=mesh(new THREE.TorusGeometry(.36,.06,8,28),gold,g,0,0,0,PI/2-.25,.0,.45); t.scale.set(1,1.1,1);
+      const bl2=new THREE.Mesh(new THREE.CylinderGeometry(.34,.08,.5,18,1,true),gold); bl2.position.set(-.2,.78,.1); bl2.rotation.set(-.35,0,.2); g.add(bl2);
+      const inner=new THREE.Mesh(new THREE.CircleGeometry(.32,18),toon(0x8a6a2a,.3)); inner.position.set(-.2,1.03,.18); inner.rotation.set(-PI/2-.35,0,.2); g.add(inner);
+      cyl(.025,.025,.3,gold,g,.02,.33,.16,.6,0,0,8); [-.03,0,.03].forEach(x=>cyl(.016,.016,.1,gold,g,x+.1,.0,.32,0,0,0,6));};
+    // two by two behind the drum major
+    const sp=1/R0;
+    const t1=mem(-1.1*sp,-.45,{hair:'long'},trumpet,'trumpet'), t2=mem(-1.1*sp,.45,{},trumpet,'trumpet');
+    const s1=mem(-2.1*sp,-.45,{},snare,'snare'), s2=mem(-2.1*sp,.45,{hair:'bob'},snare,'snare');
+    const bd=mem(-3.15*sp,-.45,{},bass,'bass'), cy=mem(-3.15*sp,.45,{hair:'pony'},null,'cymbal');
+    const tb=mem(-4.2*sp,-.45,{},tuba,'tuba'), t3=mem(-4.2*sp,.45,{hair:'bun'},trumpet,'trumpet');
+    // sticks and mallets
+    [s1,s2].forEach(w=>[0,1].forEach(i=>{const s=new THREE.Mesh(STICK,toon(0xd9b48a,.4)); s.rotation.set(.55,i?-.35:.35,0); inHand(w,i,s);}));
+    [0,1].forEach(i=>{const g=new THREE.Group(); const s=new THREE.Mesh(STICK,toon(0xd9b48a,.4)); g.add(s); g.add(ball(.05,cream,0,0,.4)); g.rotation.set(.1,i?-1.1:1.1,0); inHand(bd,i,g);});
+    cy.cym=[0,1].map(i=>{const g=new THREE.Group(); const d=new THREE.Mesh(new THREE.CylinderGeometry(.19,.19,.016,22),gold); d.rotation.z=PI/2; g.add(d); g.add(ball(.03,gold,i?-.02:.02,0,0)); return inHand(cy,i,g);});
+    cy.flash=glow(0xfff0b0,1.2,0); cy.body.add(cy.flash);
+    // kids skipping along behind with little flags
+    const flag=(col)=>{const g=new THREE.Group(); const p=new THREE.Mesh(new THREE.CylinderGeometry(.012,.012,.55,5),cream); p.position.y=.2; g.add(p);
+      const f=new THREE.Mesh(new THREE.PlaneGeometry(.26,.17),new THREE.MeshLambertMaterial({color:col,emissive:new THREE.Color(col).multiplyScalar(.35),side:THREE.DoubleSide})); f.position.set(.13,.4,0); g.add(f); g.userData.f=f; return g;};
+    [[-5.3*sp,-.3,0xc8433a],[-5.9*sp,.35,0x2f6b4f],[-6.5*sp,-.1,0xe7c35a]].forEach(([l,dr,col],k)=>{
+      const w=person({name:'밴드 따라가는 꼬마',follow:li,lead:l,dr,lines:['나도 밴드 할래!','둥둥둥~!','같이 행진해요!'],make:()=>makeFolk(look({scale:.64+k*.02,human:k!==1}))},k===2);
+      w.band='kid'; w.flag=inHand(w,1,flag(col)); BAND.members.push(w);});
+    // the drum major and the band animate in time: two steps a second
+    const beatPose=(w,v,t)=>{const B=BAND.t*2, b=B%1, k=Math.floor(B), [hl,hr]=v.hands;
+      switch(w.band){
+        case 'major':{const up=Math.abs(Math.sin(B*PI)); setH(hr,S(.24,1.18+up*.32,.3)); setH(hl,S(-.27,.98,-.02)); w.baton.rotation.x=BAND.t*5.5; w.baton.rotation.z=.4; break;}
+        case 'trumpet':setH(hr,S(.035,1.43,.38)); setH(hl,S(-.035,1.4,.47)); v.body.rotation.x=-.04-Math.max(0,Math.sin(B*PI))*.03; break;
+        case 'snare':{const L=k%2===0, e=Math.sin(b*PI); const hit=S(.1,1.12,.28), up=S(.13,1.32,.2);
+          setH(hl,lerp3(S(-.1,1.12,.28),S(-.13,1.32,.2),L?1-e:e)); setH(hr,lerp3(hit,up,L?e:1-e)); break;}
+        case 'bass':{const e=Math.abs(Math.sin(B*PI*.5)); setH(hl,lerp3(S(-.26,1.1,.5),S(-.38,1.18,.38),k%2?e:0)); setH(hr,lerp3(S(.26,1.1,.5),S(.38,1.18,.38),k%2?0:e)); break;}
+        case 'cymbal':{const ph=(B/2)%1, c=ph<.15?ph/.15:ph<.3?1-(ph-.15)/.15:0; const x=.24-c*.19; setH(hl,S(-x,1.18,.42)); setH(hr,S(x,1.18,.42));
+          w.flash.material.opacity=ph<.3&&ph>.12?.9:Math.max(0,w.flash.material.opacity-.05); w.flash.position.set(0,1.18,.48); break;}
+        case 'tuba':setH(hr,S(.1,1.12,.32)); setH(hl,S(-.12,1.02,.28)); break;
+        case 'kid':{const s=Math.sin(t*6+v.seed); setH(hr,[.42,1.2+s*.08,.15]); if(w.flag) w.flag.rotation.z=s*.35; v.body.position.y+=Math.abs(Math.sin(t*5+v.seed))*.05; break;}
+      }};
+    [lead,...BAND.members].forEach(w=>{const base=w.anim; w.anim=(v,mv,t)=>{if(w.band!=='kid') v.phase=BAND.t*PI*2; base(v,w.band==='kid'?mv:true,t); beatPose(w,v,t);};});
+    XTRA.upd.push(dt=>{BAND.t+=dt;
+      // every so often the band halts and plays on the spot (marching in place)
+      BAND.haltT-=dt; if(BAND.haltT<=0){BAND.haltT=32+Math.random()*16; lead.pause=6; if(Math.hypot(hero.position.x-lead.root.position.x,hero.position.z-lead.root.position.z)<18) say(lead,true,'제자리~ 서! 연주 시작!');}
+      // notes float up from the band
+      if(!inside){BAND.notesT-=dt; if(BAND.notesT<=0){BAND.notesT=.45+Math.random()*.3; const w=pick(BAND.members.filter(m=>m.band!=='kid')), p=w.root.position;
+        const sp2=new THREE.Sprite(new THREE.SpriteMaterial({map:NOTE_TEX,transparent:true,depthWrite:false})); sp2.scale.set(.42,.42,1); sp2.position.set(p.x+(Math.random()-.5)*.4,2.5,p.z+(Math.random()-.5)*.4); scene.add(sp2);
+        notes.push({s:sp2,t:0,dx:(Math.random()-.5)*.6,dz:(Math.random()-.5)*.6});}}
+    });
+    XTRA.band=lead;
+  }
+
+  /* ===== 눈 미끄럼틀: a snow slide on the south side of the plaza ===== */
+  {
+    const th=66*PI/180, RC=26.2, C=new V3(Math.cos(th)*RC,0,Math.sin(th)*RC), dn=new V3(Math.sin(th),0,-Math.cos(th));
+    const G=new THREE.Group(); G.position.copy(C); G.rotation.y=Math.atan2(dn.x,dn.z); scene.add(G);
+    const W=(x,y,z)=>new V3(x,y,z).applyAxisAngle(new V3(0,1,0),G.rotation.y).add(C); // local -> world
+    const TOP=2.5, Z0=-3.5, Z1=3.4, ZS=-6.5, ZP=-4.9, ZE=5.7;
+    const chuteY=z=>z<=Z0?TOP:z>=Z1?0:TOP*(.5+.5*Math.cos(PI*(z-Z0)/(Z1-Z0)));
+    const ridge=z=>z<ZS?0:z<ZP?TOP*(.5-.5*Math.cos(PI*(z-ZS)/(ZP-ZS))):chuteY(z);
+    // the snow hill, a ridge with the chute along its top
+    {const nz=60, nx=26, pos=[], idx=[], zA=ZS-.9, zB=ZE+.6;
+      for(let i=0;i<=nz;i++){const z=zA+(zB-zA)*i/nz, H=Math.max(ridge(z),z>Z1?Math.max(0,.18*(1-(z-Z1)/(zB-Z1))):0), half=.8+1.0+H*.65;
+        for(let j=0;j<=nx;j++){const u=j/nx*2-1, x=u*(half+.5), ax=Math.abs(x); let y;
+          if(ax<.8) y=H; else {const q=Math.min(1,(ax-.8)/(half-.8+.5)); y=H*(.5+.5*Math.cos(PI*q));}
+          y+=Math.sin(i*1.7+j*.9)*.025*(1-Math.abs(u)); pos.push(x,Math.max(0,y)+.02,z);}}
+      for(let i=0;i<nz;i++) for(let j=0;j<nx;j++){const a=i*(nx+1)+j, b=a+1, c=a+nx+1, d=c+1; idx.push(a,c,b,b,c,d);}
+      const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3)); g.setIndex(idx); g.computeVertexNormals();
+      const hill=new THREE.Mesh(g,toon(0xf2f6fc,.42)); G.add(hill);}
+    // the icy chute: a U-shaped channel
+    {const prof=[[-.66,.34],[-.6,.33],[-.52,.16],[-.4,.05],[-.2,.0],[0,0],[.2,0],[.4,.05],[.52,.16],[.6,.33],[.66,.34]];
+      const n=70, pos=[], idx=[], zA=Z0-.3, zB=ZE-.3;
+      for(let i=0;i<=n;i++){const z=zA+(zB-zA)*i/n, y0=chuteY(z)+.05; prof.forEach(([x,y])=>pos.push(x,y0+y,z));}
+      const m=prof.length; for(let i=0;i<n;i++) for(let j=0;j<m-1;j++){const a=i*m+j, b=a+1, c=a+m, d=c+1; idx.push(a,c,b,b,c,d);}
+      const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3)); g.setIndex(idx); g.computeVertexNormals();
+      const ch=new THREE.Mesh(g,new THREE.MeshLambertMaterial({color:0xbfe2ff,emissive:0x3a5a7a,side:THREE.DoubleSide})); ch.userData.keep=true; G.add(ch);
+      // candy-striped rails along both edges
+      [-1,1].forEach(sd=>{for(let k=0;k<22;k++){const za=zA+(zB-zA)*k/22, zb=zA+(zB-zA)*(k+1)/22;
+        const pts=[0,.5,1].map(f=>{const z=za+(zb-za)*f; return new V3(sd*.68,chuteY(z)+.42,z);});
+        G.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts),3,.045,6,false),k%2?cream:red));}});}
+    // stairs up the back, a deck on top with a candy-cane roof
+    for(let i=0;i<9;i++){const z=ZS+.15+i*(ZP-ZS-.15)/9, y=(i+1)*TOP/9; box(1.0,.1,.24,wood,G,0,y-.05,z); box(1.0,y,.24,toon(0xe9eef6,.4),G,0,y/2-.06,z);}
+    [-1,1].forEach(sd=>{const pts=[new V3(sd*.55,.9,ZS),new V3(sd*.55,TOP+.9,ZP)]; G.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(pts[0],pts[1]),2,.04,6,false),red));
+      cyl(.04,.04,.9,cream,G,sd*.55,.45,ZS,0,0,0,6);});
+    box(1.9,.14,1.7,wood,G,0,TOP-.02,(ZP+Z0)/2-.05); box(1.95,.06,1.75,toon(0xf4f8ff,.4),G,0,TOP+.06,(ZP+Z0)/2-.05);
+    const cz=(ZP+Z0)/2-.05;
+    [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sz])=>{for(let k=0;k<6;k++) cyl(.07,.07,.3,k%2?cream:red,G,sx*.88,TOP+.2+k*.3,cz+sz*.78,0,0,0,10);});
+    [-1,1].forEach(sd=>{box(.05,.05,1.6,red,G,sd*.9,TOP+.75,cz); box(.04,.5,.04,cream,G,sd*.9,TOP+.45,cz);});
+    const roof=mesh(new THREE.ConeGeometry(1.55,1.0,4),red,G,0,TOP+2.35,cz,0,PI/4,0); roof.scale.set(1,1,.98);
+    mesh(new THREE.ConeGeometry(1.45,.32,4),toon(0xf4f8ff,.45),G,0,TOP+2.02,cz,0,PI/4,0);
+    G.add(ball(.13,toon(0xffd166,.9),0,TOP+2.95,cz));
+    // run-out bank and a little fence of candy canes along the plaza side
+    G.add(ball(1.0,toon(0xf2f6fc,.42),0,0,ZE+.55,1.4,.45,.7));
+    for(let k=0;k<6;k++){const z=Z0+1+k*1.5; const x=1.0+.8+chuteY(z)*.65+.55; cyl(.05,.05,.8,k%2?cream:red,G,x,.4,z,0,0,0,8); mesh(new THREE.TorusGeometry(.1,.05,6,10,PI),k%2?cream:red,G,x-.1,.8,z,0,0,0);}
+    const sign=new THREE.Mesh(new THREE.PlaneGeometry(2.4,.56),new THREE.MeshBasicMaterial({map:signTex('눈썰매 미끄럼틀','#2f5a8a','#fff3dc',640,72)}));
+    sign.position.set(.99,TOP+1.55,cz); sign.rotation.y=PI/2; G.add(sign);
+    const sign2=sign.clone(); sign2.position.x=-.99; sign2.rotation.y=-PI/2; G.add(sign2);
+    // lights along the rails and round the roof
+    {const P=[],C=[],c=new THREE.Color(); [-1,1].forEach(sd=>{for(let k=0;k<=34;k++){const z=Z0-.3+(ZE-Z0)*k/34; P.push(sd*.68,chuteY(z)+.52,z); c.setHex(k%3===0?0xffd166:k%3===1?0x6fb8ff:0xfff0c8); C.push(c.r,c.g,c.b);}});
+      for(let k=0;k<24;k++){const a=k/24*PI*2, r=1.05/Math.max(Math.abs(Math.cos(a)),Math.abs(Math.sin(a))); P.push(Math.cos(a)*r,TOP+1.82,cz+Math.sin(a)*r); c.setHex(PK_BULB[k%PK_BULB.length]); C.push(c.r,c.g,c.b);}
+      G.userData.bulbs=bulbs(P,C,.34,G);}
+    bake(G);
+    G.children.forEach(o=>{if(o.isMesh) o.userData.slide=true;}); G.userData.xtra=()=>slideClick(); XTRA.hit.push(G);
+    // keep walkers and my character off the hill
+    for(let z=ZS-.6;z<=ZE+.4;z+=1.2){const H=ridge(z), m=1.35+H*.62, p=W(0,0,z); obstacles.push({x:p.x,z:p.z,m}); heroBlocks.push({x:p.x,z:p.z,m:m-.15});}
+    // kids going round: climb, slide, then walk back round the far side of the hill
+    const PATH=[[0,0,ZS-.6],[0,0,ZS-.05]];
+    const loopBack=[[0,0,ZE-.1],[-.9,0,ZE+.35],[-3.4,0,ZE-.5],[-3.9,0,0],[-3.8,0,ZS],[-2.0,0,ZS-1.0],[0,0,ZS-.6]];
+    const walkLen=(()=>{let L=0; for(let i=1;i<loopBack.length;i++) L+=Math.hypot(loopBack[i][0]-loopBack[i-1][0],loopBack[i][2]-loopBack[i-1][2]); return L;})();
+    const T={climb:2.4,deck:1.1,sit:1.0,slide:3.0,stand:.8,walk:walkLen/1.15}; T.all=T.climb+T.deck+T.sit+T.slide+T.stand+T.walk;
+    const slideZ=u=>{const D=ZE-.1-(Z0-.1); return (Z0-.1)+D*(u<.72?Math.pow(u/.72,2)*.78:.78+.22*(1-Math.pow(1-(u-.72)/.28,2)));};
+    const along=(L,d)=>{let i=1; for(;i<L.length;i++){const s=Math.hypot(L[i][0]-L[i-1][0],L[i][2]-L[i-1][2]); if(d<=s){const f=d/s; return [L[i-1][0]+(L[i][0]-L[i-1][0])*f,0,L[i-1][2]+(L[i][2]-L[i-1][2])*f,Math.atan2(L[i][0]-L[i-1][0],L[i][2]-L[i-1][2])];} d-=s;}
+      const e=L[L.length-1]; return [e[0],0,e[2],0];};
+    // where someone is at time q into one go round: local position, facing, and what they're doing
+    const pose=q=>{
+      if(q<T.climb){const f=q/T.climb, z=ZS-.05+(ZP+.2-(ZS-.05))*f; return {x:0,y:Math.min(TOP,ridge(z)+.04)+.0,z,yaw:0,mode:'climb',mv:true};} q-=T.climb;
+      if(q<T.deck){const f=q/T.deck; return {x:0,y:TOP+.09,z:ZP+.2+(Z0-.15-ZP-.2)*f,yaw:0,mode:'walk',mv:true};} q-=T.deck;
+      if(q<T.sit) return {x:0,y:TOP+.09,z:Z0-.15,yaw:0,mode:'sit',mv:false}; q-=T.sit;
+      if(q<T.slide){const z=slideZ(q/T.slide); return {x:0,y:chuteY(z)+.07,z,yaw:0,mode:'slide',mv:false,u:q/T.slide};} q-=T.slide;
+      if(q<T.stand) return {x:0,y:.07,z:ZE-.1,yaw:0,mode:'stand',mv:false}; q-=T.stand;
+      const p=along(loopBack,q/T.walk*walkLen); return {x:p[0],y:0,z:p[2],yaw:p[3],mode:'walk',mv:true};};
+    const SL={kids:[],T,pose,W,G,ridge,chuteY,ZS,ZP,Z0,ZE,TOP,parents:[]};
+    const sled=(human,col)=>{const g=new THREE.Group();
+      if(human){const t=new THREE.Mesh(new THREE.TorusGeometry(.36,.15,8,18),toon(col,.4)); t.rotation.x=PI/2; t.position.y=.15; g.add(t);}
+      else{[-1,1].forEach(sd=>{box(.05,.05,.9,toon(0x8a5a3a,.3),g,sd*.24,.04,0); const tip=mesh(new THREE.TorusGeometry(.1,.025,5,8,PI),toon(0x8a5a3a,.3),g,sd*.24,.14,.45,0,PI/2,0);});
+        box(.58,.05,.78,toon(col,.35),g,0,.16,-.02); [-1,1].forEach(sd=>box(.04,.12,.04,toon(0x8a5a3a,.3),g,sd*.24,.1,sd*.25));}
+      g.updateMatrixWorld(true); const M=new THREE.Mesh(mergeMeshes(g.children.filter(c=>c.isMesh),new THREE.Matrix4()),FOLK_BAKE_MAT); M.userData.noCast=true; return M;};
+    const SLINES=['슝~~~!','한 번 더 탈래요!','엄청 빨라요!','무서운데 재밌어요!','내 차례다!','눈썰매 최고!'];
+    for(let k=0;k<6;k++){const human=k%3===1, col=[0xc8433a,0x3b5f99,0x2f6b4f,0xd97aa8,0xe0b84a,0x9b5fb0][k];
+      const w=person({name:'눈썰매 타는 꼬마',spot:{x:C.x,z:C.z,yaw:0},lines:SLINES,make:()=>makeFolk(look({scale:.66+Math.random()*.05,human,hatType:human?pick(['beanie','santa','earmuff']):undefined}))},k===5);
+      const s=sled(human,col); w.root.add(s); w.sled=s; w.slideHuman=human; w.q=k*T.all/6+.3; w.ph=0;
+      const base=w.anim; w.anim=(v,mv,t)=>{const P=w.P; if(!P){base(v,false,t); return;}
+        if(P.mode==='slide'||P.mode==='sit'){base(v,false,t); const e=P.mode==='slide'?Math.sin(Math.min(1,P.u*1.6)*PI*.5):0;
+          if(w.human){setH(v.hands[0],[-.42,.95+e*.35,.25]); setH(v.hands[1],[.42,.95+e*.35,.25]);} else {setH(v.hands[0],[-.45,.8+e*.45,.2]); setH(v.hands[1],[.45,.8+e*.45,.2]); v.body.position.y-=.08;}
+          v.body.rotation.x=-.12-e*.1;}
+        else{v.phase=w.ph; base(v,P.mv,t); if(P.mode==='climb'){v.body.rotation.x=.12;} if(P.mode==='stand'){setH(v.hands[1],[.42,1.25+Math.sin(t*9)*.06,.15]);}}};
+      SL.kids.push(w);}
+    // grown-ups cheering at the bottom
+    [[2.3,ZE+.9],[3.1,ZE+.1],[2.6,ZE-1.0]].forEach(([x,z],k)=>{const p=W(x,0,z), f=W(0,0,ZE-1.5);
+      const w=person({name:k===1?'사진 찍는 엄마':'응원하는 아빠',make:()=>makeFolk(look(k===2?{scale:.68}:{})),spot:{x:p.x,z:p.z,yaw:Math.atan2(f.x-p.x,f.z-p.z)},audience:true,cheerT:0,
+        lines:k===1?['잘한다, 우리 아기!','여기 봐~ 찰칵!','한 번 더 타자!']:['우와, 빠르다!','조심해서 내려와~','최고야!']},k===2);
+      obstacles.push({x:p.x,z:p.z,m:.5}); heroBlocks.push({x:p.x,z:p.z,m:.42}); SL.parents.push(w); CROWD.aud.push(w);});
+    let cheerT=0;
+    XTRA.upd.push((dt,t)=>{
+      for(const w of SL.kids){const prev=w.P; w.q=(w.q+dt)%T.all; const P=pose(w.q); w.P=P; if(P.mv) w.ph+=dt*7*(P.mode==='climb'?.9:1.1);
+        const wp=W(P.x,0,P.z); w.spot.x=wp.x; w.spot.z=wp.z; w.spot.yaw=G.rotation.y+P.yaw; w.root.position.y=P.y;
+        const seated=P.mode==='slide'||P.mode==='sit';
+        if(w.slideHuman&&w.legs) w.legs.forEach(L=>{L.visible=!seated;});
+        if(seated){w.sled.position.set(0,w.slideHuman?.02:0,0); w.sled.rotation.set(0,0,0); if(w.slideHuman) w.root.position.y-=.32;}
+        else{w.sled.position.set(.0,P.mode==='climb'?-.1:0,-.75); w.sled.rotation.set(P.mode==='climb'?-.5:0,0,0);}
+        if(prev&&prev.mode==='sit'&&P.mode==='slide'){if(Math.hypot(hero.position.x-wp.x,hero.position.z-wp.z)<20&&Math.random()<.6) say(w,false,pick(['슝~~~!','간다아~!','야호~!']));
+          cheerT=0; SL.parents.forEach(p=>{p.cheerT=2.2;});}}
+      cheerT+=dt;
+    });
+    // my character can have a go too
+    function slideClick(){
+      if(XTRA.ride) return;
+      if(inside||trip.state!=='none'||tour.state!=='none') return;
+      const st=W(0,0,ZS-1.3); toast('눈썰매 미끄럼틀 타러 가요!');
+      goTo(st,()=>{XTRA.ride={kind:'slide',t:0,from:hero.position.clone()}; moveTarget=null; onArrive=null; if(sitting) standUp();
+        if(!SL.heroSled){SL.heroSled=sled(false,0xc8433a); SL.heroSled.scale.setScalar(1.35);} });
+    }
+    XTRA.rideUpd=(dt)=>{
+      const R=XTRA.ride; if(!R||R.kind!=='slide') return;
+      R.t+=dt; moveTarget=null; onArrive=null;
+      const hs=SL.heroSled; let q=R.t, pos, yaw=G.rotation.y, sledOn=false;
+      const a0=W(0,0,ZS-1.3), a1=W(0,0,ZS-.1);
+      if(q<.6){const f=q/.6; pos=new V3().lerpVectors(R.from,a1,f); pos.y=0;}
+      else if((q-=.6)<1.8){const f=q/1.8, z=ZS-.05+(ZP+.2-(ZS-.05))*f; pos=W(0,0,z); pos.y=Math.min(TOP,ridge(z))+.02; walking=true;}
+      else if((q-=1.8)<1.0){const f=q/1.0, z=ZP+.2+(Z0-.2-ZP-.2)*f; pos=W(0,0,z); pos.y=TOP+.09; walking=true;}
+      else if((q-=1.0)<.8){pos=W(0,0,Z0-.2); pos.y=TOP+.09; sledOn=true; if(!R.said){R.said=true; toast('꽉 잡아요… 출발!');}}
+      else if((q-=.8)<2.7){const u=q/2.7, z=slideZ(u); pos=W(0,0,z); pos.y=chuteY(z)+.07; sledOn=true; if(!R.wee){R.wee=true; toast('슝~~~~!'); SL.parents.forEach(p=>{p.cheerT=2.4;});}}
+      else if((q-=2.7)<.7){pos=W(0,0,ZE-.1); pos.y=.07; sledOn=true;}
+      else{pos=W(1.9,0,ZE+.4); pos.y=0; XTRA.ride=null; if(hs.parent) hs.parent.remove(hs); toast('재밌었다! 또 타려면 미끄럼틀을 눌러요'); hero.position.copy(pos); return;}
+      hero.position.copy(pos); targetYaw=yaw;
+      if(sledOn){if(hs.parent!==hero) hero.add(hs); hs.position.set(0,-.02,0); hs.rotation.set(0,0,0);} else if(hs.parent) hs.parent.remove(hs);
+    };
+    XTRA.slide=SL;
+  }
+
+  /* ===== 빛의 터널: arches of lights over the street to the amusement park ===== */
+  {
+    const S0=28.9, N=12, GAP=1.0, HW=2.85, PH=2.3, P=[], C=[], base=[], sv=[], c=new THREE.Color();
+    const frame=new THREE.Group(); scene.add(frame);
+    const fm=toon(0x7d8799,.25);
+    const archPts=(s)=>{const pts=[]; pts.push(stPt(s,-HW,0),stPt(s,-HW,PH*.5),stPt(s,-HW,PH)); for(let i=1;i<24;i++){const a=PI-i/24*PI; pts.push(stPt(s,Math.cos(a)*HW,PH+Math.sin(a)*HW));} pts.push(stPt(s,HW,PH),stPt(s,HW,PH*.5),stPt(s,HW,0)); return pts;};
+    const PAL=[[0xffd27a,0xfff0c8],[0xcfe6ff,0xffffff],[0xffd27a,0xff9ab8],[0xcfe6ff,0xfff0c8]];
+    for(let k=0;k<N;k++){const s=S0+k*GAP;
+      const pts=archPts(s);
+      frame.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts,false,'centripetal'),60,.028,4,false),fm));
+      const curve=new THREE.CatmullRomCurve3(pts,false,'centripetal'), L=curve.getLength(), n=Math.round(L/.16), pal=PAL[k%PAL.length];
+      for(let i=0;i<=n;i++){const p=curve.getPointAt(i/n); P.push(p.x,p.y+.05,p.z); c.setHex(pal[i%2]); C.push(c.r,c.g,c.b); base.push(c.r,c.g,c.b); sv.push(s+(i/n-.5)*.4);}
+      // feet
+      [-1,1].forEach(sd=>{const f=stPt(s,sd*HW,0); const b=new THREE.Mesh(new THREE.CylinderGeometry(.12,.15,.12,8),toon(0x3a4252,.3)); b.position.set(f.x,.06,f.z); frame.add(b);});
+    }
+    // long strings joining the arches
+    const E=S0+(N-1)*GAP;
+    [[-HW,1.2],[HW,1.2],...[30,60,90,120,150].map(d=>[Math.cos(d*PI/180)*HW,PH+Math.sin(d*PI/180)*HW])].forEach(([p,y],k)=>{
+      const a=stPt(S0,p,0), b=stPt(E,p,0); a.y=y; b.y=y;
+      frame.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(a,b),8,.018,4,false),fm));
+      const n=Math.round((E-S0)/.3); for(let i=0;i<=n;i++){const f=i/n, q=new V3().lerpVectors(a,b,f); P.push(q.x,q.y-.06,q.z); c.setHex(k%2?0xfff0c8:0xffd27a); C.push(c.r,c.g,c.b); base.push(c.r,c.g,c.b); sv.push(S0+(E-S0)*f);}});
+    bake(frame); noCast(frame);
+    frame.userData.xtra=()=>{if(inside||trip.state!=='none'||tour.state!=='none') return; toast('빛의 터널이에요. 천천히 걸어서 지나가 보세요 ✨'); goTo(stPt(31,0));}; XTRA.hit.push(frame);
+    const pts=bulbs(P,C,.62); const col=pts.geometry.attributes.color;
+    const core=new THREE.Points(pts.geometry,new THREE.PointsMaterial({size:.2,map:GLOW,vertexColors:true,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending})); core.frustumCulled=false; scene.add(core);
+    // a warm glow on the cobbles under the arches
+    const pool=new THREE.Mesh(new THREE.PlaneGeometry(5.6,E-S0+1.6),new THREE.MeshBasicMaterial({map:GLOW,color:0xffc27a,transparent:true,opacity:.4,depthWrite:false,blending:THREE.AdditiveBlending}));
+    pool.rotation.x=-PI/2; pool.rotation.z=Math.atan2(-ST_UX,-ST_UZ); const pc=stPt((S0+E)/2,0); pool.position.set(pc.x,.035,pc.z); scene.add(pool);
+    // signs at both ends
+    const tsign=(s,face,txt)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(2.3,.55),new THREE.MeshBasicMaterial({map:signTex(txt,'#3a2266','#ffe2b8',640,72),color:0xf0e8f0})); const p=stPt(s,0); m.position.set(p.x,PH+HW+.5,p.z); m.rotation.y=Math.atan2(ST_UX,ST_UZ)+(face<0?PI:0); scene.add(m);
+      const sg=glow(0xffd27a,2.6,.35); sg.position.copy(m.position); scene.add(sg);};
+    tsign(S0-.05,-1,'✨ 빛의 터널 ✨'); tsign(E+.05,1,'✨ 빛의 터널 ✨');
+    XTRA.upd.push((dt,t)=>{if(inside) return; const hs=stAP(hero.position.x,hero.position.z).s; if(hs<14) {if(((t*10)|0)%3) return;}
+      const a=col.array;
+      for(let i=0;i<sv.length;i++){const w=.5+.5*Math.sin(sv[i]*1.5-t*3.4), tw=(i*7919%13===((t*6)|0)%13)?.35:0, k=.42+.58*w*w+tw;
+        a[i*3]=base[i*3]*k; a[i*3+1]=base[i*3+1]*k; a[i*3+2]=base[i*3+2]*k;}
+      col.needsUpdate=true; pool.material.opacity=.32+.08*Math.sin(t*1.7);});
+  }
+}
+function updateXtra(dt,t){for(const f of XTRA.upd) f(dt,t);}
+
 FX.markShadows(scene);
 /* ---------- loop ---------- */
 let last=performance.now(), clock=0;
@@ -6929,6 +7451,7 @@ function tick(now){
   if(tour.state!=='none'&&tour.state!=='top'){kx=0; kz=0;}
   if(trip.state!=='none'&&trip.state!=='inside'){kx=0; kz=0;}
   if(inside&&inside.room.ride){kx=0; kz=0;}
+  if(XTRA.ride){kx=0; kz=0;}
   walking=false;
   if(kx||kz){
     if(sitting) standUp(); moveTarget=null; onArrive=null;
@@ -6964,9 +7487,9 @@ function tick(now){
       if(fpMode&&ptrs.size===0&&!lookedWhileWalking){let d2=Math.atan2(-vx,-vz)-cam.yaw; d2=Math.atan2(Math.sin(d2),Math.cos(d2)); cam.yaw+=d2*Math.min(1,dt*3);}
     }
   }
-  if(!sitting&&tour.state==='none'&&trip.state==='none'&&!inside){for(const o of heroBlocks){const dx=hero.position.x-o.x,dz=hero.position.z-o.z,d=Math.hypot(dx,dz); if(d<o.m&&d>1e-4){const k=(o.m-d)/d; hero.position.x+=dx*k; hero.position.z+=dz*k;}}}
+  if(!sitting&&!XTRA.ride&&tour.state==='none'&&trip.state==='none'&&!inside){for(const o of heroBlocks){const dx=hero.position.x-o.x,dz=hero.position.z-o.z,d=Math.hypot(dx,dz); if(d<o.m&&d>1e-4){const k=(o.m-d)/d; hero.position.x+=dx*k; hero.position.z+=dz*k;}}}
   if(moveTarget){moveT+=dt; if(moveT>18){moveTarget=null; onArrive=null;}}
-  updateTour(dt); updateTrip(dt);
+  updateTour(dt); updateTrip(dt); if(XTRA.ride) XTRA.rideUpd(dt);
   let dy=targetYaw-heroYaw; dy=Math.atan2(Math.sin(dy),Math.cos(dy)); heroYaw+=dy*Math.min(1,dt*10); hero.rotation.y=heroYaw;
 
   // body motion
@@ -6994,7 +7517,7 @@ function tick(now){
   }
   if(skyYaw!==null){let d=skyYaw-cam.yaw; d=Math.atan2(Math.sin(d),Math.cos(d)); cam.yaw+=d*Math.min(1,dt*3); if(Math.abs(d)<.004) skyYaw=null;}
   {const up=fpMode?fpE>.3:cam.pitch<-.2; if(up!==skyUp){skyUp=up; bSky.setAttribute('aria-pressed',String(up)); bSky.textContent=up?'광장 보기':'밤하늘 보기';}}
-  focus.lerp(tmpV.set(hero.position.x,2.6+((tour.state!=='none'||inside)?hero.position.y:0),hero.position.z),1-Math.exp(-dt*(reduceMotion?20:4)));
+  focus.lerp(tmpV.set(hero.position.x,2.6+((tour.state!=='none'||inside||XTRA.ride)?hero.position.y:0),hero.position.z),1-Math.exp(-dt*(reduceMotion?20:4)));
   const ep=Math.max(cam.pitch,.04), cp=Math.cos(ep), cdist=inside?Math.min(cam.dist,inside.room.park?(inside.room.camCap||13):7.5):cam.dist;
   p3.set(focus.x+Math.sin(cam.yaw)*cdist*cp,focus.y+Math.sin(ep)*cdist,focus.z+Math.cos(cam.yaw)*cdist*cp);
   const cr=Math.hypot(p3.x,p3.z);
@@ -7064,7 +7587,7 @@ function tick(now){
   }
 
   // passers-by and blinking house lights
-  updateWalkers(dt,clock); updateCrowd(dt,clock); updateFireworks(dt); updateNotes(dt); updateSnowFight(dt); updateWatchers(dt); updateOpenWindows(dt,clock); updateSleigh(dt,clock); updateMP(dt,clock); updateStreet(dt,clock);
+  updateXtra(dt,clock); updateWalkers(dt,clock); updateCrowd(dt,clock); updateFireworks(dt); updateNotes(dt); updateSnowFight(dt); updateWatchers(dt); updateOpenWindows(dt,clock); updateSleigh(dt,clock); updateMP(dt,clock); updateStreet(dt,clock);
   if(houseA){const k=.5+.5*Math.sin(clock*(reduceMotion?.8:2.2)); houseA.material.opacity=.3+.7*k; houseB.material.opacity=.3+.7*(1-k);}
 
   // tap marker
@@ -7072,6 +7595,7 @@ function tick(now){
 
   FX.update(dt); SMOKE.update(dt); SPARKLE.update(clock); skyTwinkle(clock);
   for(const m of HUMANS) if(m.root.visible) m.post();
+  PEEP.update(dt);
   FX.render(clock);
   tmpV.set(hero.position.x,hero.position.y+2.05+bodyG.position.y,hero.position.z);
   if(fpBlend>.6) nameTag.style.visibility='hidden'; else placeLabel(nameTag,tmpV);
